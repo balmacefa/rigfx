@@ -26,13 +26,16 @@ button[aria-pressed=true]:hover{transform:translateY(-1px);opacity:.9}
 .card h3{margin:.6em 0 .2em;font-size:1rem}.card code{color:var(--mut);font-size:.78rem;line-height:1.4;display:block}
 pre{background:var(--card);padding:14px;border-radius:10px;overflow:auto;font-size:.85rem}
 footer{color:var(--mut);font-size:.9rem}
+.skip-link{position:absolute;top:-40px;left:12px;background:var(--acc);color:#1a1206;padding:10px 20px;border-radius:8px;font-weight:600;z-index:100;transition:top .3s ease,box-shadow .3s ease}  
+.skip-link:focus{top:12px;box-shadow:0 4px 20px rgba(255,184,74,.5);outline:3px solid var(--ink);outline-offset:3px}
 </style></head><body>
+<a href="#main" class="skip-link">Skip to main content</a>
 <header>
 <nav><a href="godot/">🎮 Arena (Godot)</a><a href="game.html">▶️ Play the arena</a><a href="https://www.balmacefa.com">👤 balmacefa.com</a><a href="https://github.com/balmacefa/rigfx">⭐ GitHub</a></nav>
 <h1>rig<span>fx</span> — one animation, any body</h1>
 <p class="lead"><strong>Animate once, use everywhere.</strong> Create your pixel-art character with just a few proportion values—then watch the magic happen. Every move (sword combos, fireballs, ground pounds) automatically adapts to their unique body.<br><br>We've built 17 different characters to show you what's possible. No re-animating. No GPU needed. Free and MIT licensed. <strong>Ready to try?</strong> <span lang="es">· Una animación, cualquier cuerpo: define las proporciones en un JSON y reutiliza todos los movimientos.</span></p>
 </header>
-<main>
+<main id="main">
 <figure style="margin:0 0 28px"><video controls playsinline preload="metadata" poster="media/rigfx-demo-poster.jpg" style="width:100%;border-radius:14px;display:block;background:#000">
 <source src="https://balmacefa.github.io/rigfx/media/rigfx-demo.mp4" type="video/mp4">
 Your browser does not support the video tag.</video><style>video:focus-visible{outline:2px solid var(--acc);outline-offset:4px}</style>
