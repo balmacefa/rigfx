@@ -10,6 +10,7 @@ header{max-width:900px;margin:0 auto;padding:18px}h1{margin:.2em 0}h1 span{color
 .fighter img{width:100%;image-rendering:pixelated;background:#14121c;border-radius:8px;transition:filter .1s}
 .bar{height:12px;background:#38344d;border-radius:6px;overflow:hidden;margin:6px 0}
 .bar>i{display:block;height:100%;background:var(--hp);transition:width .25s}
+.bar.special>i{background:linear-gradient(90deg,#ffb84a,#ff40ff,#5ac8ff);box-shadow:0 0 8px #ff40ff}
 .moves{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:720px;margin:12px auto}
 button{background:var(--card);color:var(--ink);border:1px solid #38344d;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;transition:all .15s;position:relative}
 button:hover{border-color:var(--acc);transform:translateY(-1px)}button:disabled{opacity:.4;cursor:default}
@@ -19,13 +20,17 @@ button:active,button.pressed{background:var(--acc);color:var(--bg);border-color:
 #combo{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:48px;font-weight:bold;color:var(--acc);text-shadow:0 0 20px var(--acc);opacity:0;pointer-events:none;transition:opacity .2s;z-index:10}
 #combo.show{opacity:1}
 #combo.mega{font-size:72px;color:#ff40ff;text-shadow:0 0 30px #ff40ff,0 0 60px #ff40ff}
+#combo.ultra{font-size:96px;color:#5ac8ff;text-shadow:0 0 40px #5ac8ff,0 0 80px #5ac8ff;animation:pulse .5s ease-in-out}
+@keyframes pulse{0%,100%{transform:translate(-50%,-50%) scale(1)}50%{transform:translate(-50%,-50%) scale(1.2)}}
 .combo-info{color:var(--acc);font-size:14px;margin-top:4px}
 kbd{background:var(--card);border:1px solid #38344d;border-radius:3px;padding:2px 6px;font-size:.9em;font-family:monospace}
 .crit{color:#ff40ff;font-weight:bold;text-shadow:0 0 8px #ff40ff}
 @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
 @keyframes flash{0%,100%{filter:brightness(1)}50%{filter:brightness(2.5) saturate(0)}}
+@keyframes megaflash{0%,100%{filter:brightness(1)}25%{filter:brightness(3) saturate(2) hue-rotate(90deg)}50%{filter:brightness(4) saturate(0)}75%{filter:brightness(3) saturate(2) hue-rotate(-90deg)}}
 .shake{animation:shake .4s ease-in-out}
 .flash{animation:flash .3s ease-in-out}
+.megaflash{animation:megaflash .6s ease-in-out}
 #picker{position:fixed;inset:0;background:rgba(15,14,20,.95);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:999;padding:20px;overflow-y:auto}
 #picker h2{color:var(--acc);margin:10px 0 20px}
 #picker .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;max-width:800px;width:100%}
@@ -35,11 +40,11 @@ kbd{background:var(--card);border:1px solid #38344d;border-radius:3px;padding:2p
 #picker .char-card .name{font-size:13px;color:var(--mut);text-transform:capitalize}
 </style></head><body>
 <header><h1>rigfx <span>arena</span></h1>
-<p>Pick a move to attack (or use keys <kbd>1</kbd>-<kbd>9</kbd>, <kbd>0</kbd>, <kbd>-</kbd>, <kbd>=</kbd>). Beat a foe and a new rig steps in. Wins: <span id="score">0</span></p>
+<p>Pick a move to attack (keys <kbd>1</kbd>-<kbd>9</kbd>, <kbd>0</kbd>, <kbd>-</kbd>, <kbd>=</kbd>). Fill the special meter and press <kbd>SPACE</kbd> for an ultimate attack! Wins: <span id="score">0</span></p>
 <p><a href="/">&larr; back to rigfx</a></p></header>
 <div class="arena" id="arena">
   <div id="combo"></div>
-  <div class="fighter"><div id="hname">you</div><img id="hero" alt="hero"/><div class="bar"><i id="hhp" style="width:100%"></i></div><div class="combo-info" id="combotext"></div></div>
+  <div class="fighter"><div id="hname">you</div><img id="hero" alt="hero"/><div class="bar"><i id="hhp" style="width:100%"></i></div><div class="bar special"><i id="special" style="width:0%"></i></div><div class="combo-info" id="combotext"></div></div>
   <div class="fighter"><div id="ename">foe</div><img id="foe" alt="foe"/><div class="bar"><i id="ehp" style="width:100%"></i></div></div>
 </div>
 <div id="msg">loading the roster…</div>
@@ -47,7 +52,7 @@ kbd{background:var(--card);border:1px solid #38344d;border-radius:3px;padding:2p
 <script>
 const MOVES=["sword-combo","fireball-throw","ice-lance-throw","lightning-call","meteor-call","ground-pound","rocket-launcher","holy-smite","dash-strike","earth-stomp","arrow-shot","pistol-shots"];
 const gif=(c,m)=>`media/${c}-${m}.gif`;
-let chars=[],hero,foe,hhp=100,ehp=100,score=0,busy=false,picked=false,combo=0;
+let chars=[],hero,foe,hhp=100,ehp=100,score=0,busy=false,picked=false,combo=0,special=0;
 const $=s=>document.getElementById(s);
 const rnd=a=>a[Math.floor(Math.random()*a.length)];
 let audioCtx;
@@ -60,25 +65,41 @@ function sndCombo(lvl){initAudio();const freq=200+lvl*50;playTone(freq,0.08,'sin
 function sndVictory(){initAudio();[262,330,392,523].forEach((f,i)=>setTimeout(()=>playTone(f,0.2,'sine',0.15),i*120));}
 function sndDefeat(){initAudio();[400,350,300,200].forEach((f,i)=>setTimeout(()=>playTone(f,0.25,'sawtooth',0.15,0.01,0.15),i*100));}
 function setFoe(){foe=rnd(chars.filter(c=>c!==hero));ehp=100;$("ename").textContent=foe;$("foe").src=gif(foe,"sword-combo");$("ehp").style.width="100%";}
-function newGame(){if(!picked)return;setFoe();hhp=100;combo=0;updateCombo();$("hname").textContent=hero;$("hero").src=gif(hero,"sword-combo");$("hhp").style.width="100%";$("score").textContent=score;}
+function newGame(){if(!picked)return;setFoe();hhp=100;combo=0;special=0;updateCombo();updateSpecial();$("hname").textContent=hero;$("hero").src=gif(hero,"sword-combo");$("hhp").style.width="100%";$("score").textContent=score;}
 function showPicker(){const p=document.createElement('div');p.id='picker';p.innerHTML='<h2>choose your fighter</h2><div class="grid">'+chars.map(c=>`<div class="char-card" onclick="selectChar('${c}')"><img src="${gif(c,'sword-combo')}" alt="${c}"/><div class="name">${c}</div></div>`).join('')+'</div>';document.body.appendChild(p);}
 function selectChar(c){initAudio();hero=c;picked=true;document.getElementById('picker').remove();newGame();$("msg").textContent="fight!";playTone(400,0.1,'sine',0.15);setTimeout(()=>playTone(500,0.1,'sine',0.12),80);}
 function play(img,c,m){img.src=gif(c,m)+"?x="+Math.random();}
 function updateCombo(){const ct=$("combotext");if(combo===0){ct.textContent="";}else{const mult=Math.min(1+combo*0.25,3).toFixed(2);ct.textContent=`COMBO x${combo} (${mult}x dmg)`;if(combo>=8){ct.style.color="#ff40ff";ct.style.textShadow="0 0 8px #ff40ff";}else{ct.style.color="var(--acc)";ct.style.textShadow="none";}}}
+function updateSpecial(){const sp=$("special");sp.style.width=special+"%";if(special>=100){sp.parentNode.style.boxShadow="0 0 12px #ff40ff";}else{sp.parentNode.style.boxShadow="none";}}
 function showCombo(){const c=$("combo");c.textContent=`${combo} HIT COMBO!`;c.className=combo>=8?"show mega":"show";setTimeout(()=>c.classList.remove("show","mega"),800);}
 async function attack(m){if(busy)return;busy=true;
-  sndAttack(m);play($("hero"),hero,m);combo++;updateCombo();if(combo>1){showCombo();sndCombo(combo);}const mult=Math.min(1+combo*0.25,3);let dmg=Math.floor((12+Math.random()*18)*mult);const isCrit=Math.random()<0.18;if(isCrit){dmg=Math.floor(dmg*1.75);}setTimeout(()=>sndHit(isCrit),200);ehp=Math.max(0,ehp-dmg);$("ehp").style.width=ehp+"%";
+  sndAttack(m);play($("hero"),hero,m);combo++;updateCombo();if(combo>1){showCombo();sndCombo(combo);}const mult=Math.min(1+combo*0.25,3);let dmg=Math.floor((12+Math.random()*18)*mult);const isCrit=Math.random()<0.18;if(isCrit){dmg=Math.floor(dmg*1.75);}special=Math.min(100,special+8+Math.floor(Math.random()*7));updateSpecial();setTimeout(()=>sndHit(isCrit),200);ehp=Math.max(0,ehp-dmg);$("ehp").style.width=ehp+"%";
   const foeEl=$("foe").parentNode;foeEl.classList.add("flash");$("arena").classList.add("shake");setTimeout(()=>{foeEl.classList.remove("flash");$("arena").classList.remove("shake");},400);
   $("msg").innerHTML=isCrit?`<span class="crit">CRITICAL HIT!</span> you used ${m.replace(/-/g," ")} (-${dmg})`:`you used ${m.replace(/-/g," ")} (-${dmg})`;
   await new Promise(r=>setTimeout(r,650));
   if(ehp<=0){score++;$("score").textContent=score;sndVictory();$("msg").textContent=`${foe} down! a new challenger…`;await new Promise(r=>setTimeout(r,700));setFoe();busy=false;return;}
   const em=rnd(MOVES);sndAttack(em);play($("foe"),foe,em);let edmg=8+Math.floor(Math.random()*14);const eCrit=Math.random()<0.18;if(eCrit){edmg=Math.floor(edmg*1.75);}setTimeout(()=>sndHit(eCrit),200);hhp=Math.max(0,hhp-edmg);$("hhp").style.width=hhp+"%";
   const heroEl=$("hero").parentNode;heroEl.classList.add("flash");$("arena").classList.add("shake");setTimeout(()=>{heroEl.classList.remove("flash");$("arena").classList.remove("shake");},400);
-  const prevCombo=combo;combo=0;updateCombo();const comboLost=prevCombo>2?` (COMBO BROKEN!)`:``;$("msg").innerHTML=eCrit?`<span class="crit">CRITICAL HIT!</span> ${foe} hits back with ${em.replace(/-/g," ")} (-${edmg})${comboLost}`:`${foe} hits back with ${em.replace(/-/g," ")} (-${edmg})${comboLost}`;
+  const prevCombo=combo;combo=0;updateCombo();const comboLost=prevCombo>2?` (COMBO BROKEN!)`:``;special=Math.max(0,special-15);updateSpecial();$("msg").innerHTML=eCrit?`<span class="crit">CRITICAL HIT!</span> ${foe} hits back with ${em.replace(/-/g," ")} (-${edmg})${comboLost}`:`${foe} hits back with ${em.replace(/-/g," ")} (-${edmg})${comboLost}`;
   await new Promise(r=>setTimeout(r,650));
   if(hhp<=0){sndDefeat();$("msg").textContent=`you fell after ${score} wins. restarting…`;score=0;await new Promise(r=>setTimeout(r,900));newGame();}
   busy=false;}
-$("moves").innerHTML=MOVES.map((m,i)=>{const keys=['1','2','3','4','5','6','7','8','9','0','-','='];return`<button id="btn${i}" onclick="attack('${m}')">${m.replace(/-/g," ")}<kbd>${keys[i]}</kbd></button>`;}).join("");
-document.addEventListener('keydown',e=>{const keys=['1','2','3','4','5','6','7','8','9','0','-','='];const idx=keys.indexOf(e.key);if(idx!==-1&&idx<MOVES.length){const btn=$("btn"+idx);if(!busy&&btn){btn.classList.add('pressed');attack(MOVES[idx]);setTimeout(()=>btn.classList.remove('pressed'),150);}}});
+$("moves").innerHTML=MOVES.map((m,i)=>{const keys=['1','2','3','4','5','6','7','8','9','0','-','='];return`<button id="btn${i}" onclick="attack('${m}')">${m.replace(/-/g," ")}<kbd>${keys[i]}</kbd></button>`;}).join("")+`<button id="btnult" onclick="ultimate()" style="background:linear-gradient(135deg,#ffb84a,#ff40ff);border-color:#ff40ff;font-weight:bold">🌟 ULTIMATE 🌟<kbd>SPACE</kbd></button>`;
+async function ultimate(){if(busy||special<100)return;busy=true;special=0;updateSpecial();
+  const c=$("combo");c.textContent="⚡ ULTIMATE ATTACK! ⚡";c.className="show ultra";setTimeout(()=>c.classList.remove("show","ultra"),1200);
+  initAudio();playTone(100,0.2,'sawtooth',0.3,0.001,0.1);setTimeout(()=>playTone(300,0.3,'square',0.25),80);setTimeout(()=>playTone(600,0.4,'sine',0.2),160);setTimeout(()=>playTone(1200,0.5,'sine',0.15),280);
+  const ultMove=rnd(MOVES);play($("hero"),hero,ultMove);await new Promise(r=>setTimeout(r,400));
+  let dmg=60+Math.floor(Math.random()*41);setTimeout(()=>{playNoise(0.4,0.35,1000);playTone(2000,0.4,'square',0.25);},100);ehp=Math.max(0,ehp-dmg);$("ehp").style.width=ehp+"%";
+  const foeEl=$("foe").parentNode;foeEl.classList.add("megaflash");$("arena").classList.add("shake");setTimeout(()=>{foeEl.classList.remove("megaflash");$("arena").classList.remove("shake");},600);
+  $("msg").innerHTML=`<span class="crit">⚡ ULTIMATE! ⚡</span> you unleashed devastating power (-${dmg})`;
+  await new Promise(r=>setTimeout(r,900));
+  if(ehp<=0){score++;$("score").textContent=score;sndVictory();$("msg").textContent=`${foe} obliterated! a new challenger…`;await new Promise(r=>setTimeout(r,700));setFoe();busy=false;return;}
+  const em=rnd(MOVES);sndAttack(em);play($("foe"),foe,em);let edmg=8+Math.floor(Math.random()*14);setTimeout(()=>sndHit(false),200);hhp=Math.max(0,hhp-edmg);$("hhp").style.width=hhp+"%";
+  const heroEl=$("hero").parentNode;heroEl.classList.add("flash");$("arena").classList.add("shake");setTimeout(()=>{heroEl.classList.remove("flash");$("arena").classList.remove("shake");},400);
+  $("msg").textContent=`${foe} hits back with ${em.replace(/-/g," ")} (-${edmg})`;
+  await new Promise(r=>setTimeout(r,650));
+  if(hhp<=0){sndDefeat();$("msg").textContent=`you fell after ${score} wins. restarting…`;score=0;await new Promise(r=>setTimeout(r,900));newGame();}
+  busy=false;}
+document.addEventListener('keydown',e=>{const keys=['1','2','3','4','5','6','7','8','9','0','-','='];const idx=keys.indexOf(e.key);if(idx!==-1&&idx<MOVES.length){const btn=$("btn"+idx);if(!busy&&btn){btn.classList.add('pressed');attack(MOVES[idx]);setTimeout(()=>btn.classList.remove('pressed'),150);}}else if(e.key===' '||e.code==='Space'){e.preventDefault();if(special>=100){const btn=$("btnult");btn.classList.add('pressed');ultimate();setTimeout(()=>btn.classList.remove('pressed'),150);}}});
 fetch("media/chars.json").then(r=>r.json()).then(c=>{chars=Object.keys(c);showPicker();}).catch(e=>{$("msg").textContent="could not load roster";});
 </script></body></html>
