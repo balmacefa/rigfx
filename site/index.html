@@ -15,12 +15,12 @@ button{background:var(--card);color:var(--ink);border:1px solid #38344d;border-r
 button:hover{border-color:var(--acc);transform:translateY(-1px);box-shadow:0 2px 8px rgba(255,184,74,.15)}
 button:active{transform:translateY(1px)scale(.98);box-shadow:0 1px 3px rgba(255,184,74,.2)inset;transition:all .08s ease}
 button:focus-visible{outline:2px solid var(--acc);outline-offset:2px;box-shadow:0 2px 12px rgba(255,184,74,.25)}
-button[aria-pressed=true]{background:var(--acc);color:#1a1206;border-color:var(--acc);box-shadow:0 2px 10px rgba(255,184,74,.3)}
+button[aria-pressed=true]{background:var(--acc);color:#1a1206;border-color:var(--acc);box-shadow:0 2px 10px rgba(255,184,74,.3);animation:gentlePulse 2s ease-in-out infinite}@keyframes gentlePulse{0%,100%{box-shadow:0 2px 10px rgba(255,184,74,.3)}50%{box-shadow:0 2px 14px rgba(255,184,74,.45)}}
 button[aria-pressed=true]:hover{transform:translateY(-1px);opacity:.9}
 button[aria-pressed=true]:active{transform:translateY(0)scale(.98);box-shadow:0 1px 4px rgba(255,184,74,.35)inset}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;position:relative}
 @media(max-width:680px){.grid{grid-template-columns:1fr;gap:14px}}
-.card{background:var(--card);border-radius:12px;padding:12px;transition:transform .2s ease,box-shadow .2s ease;animation:cardEnter .4s ease-out backwards}
+.card{background:var(--card);border-radius:12px;padding:12px;transition:transform .2s ease,box-shadow .2s ease,opacity .3s ease;animation:cardEnter .4s ease-out backwards}
 .card:hover{transform:translateY(-3px);box-shadow:0 6px 20px rgba(0,0,0,.4)}
 @keyframes cardEnter{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
 .card:nth-child(2){animation-delay:.05s}.card:nth-child(3){animation-delay:.1s}.card:nth-child(4){animation-delay:.15s}.card:nth-child(5){animation-delay:.2s}.card:nth-child(6){animation-delay:.25s}.card:nth-child(7){animation-delay:.3s}.card:nth-child(8){animation-delay:.35s}
@@ -30,6 +30,7 @@ pre{background:var(--card);padding:14px;border-radius:10px;overflow:auto;font-si
 footer{color:var(--mut);font-size:.9rem}
 .skip-link{position:absolute;top:-40px;left:12px;background:var(--acc);color:#1a1206;padding:10px 20px;border-radius:8px;font-weight:600;z-index:100;transition:top .3s ease,box-shadow .3s ease}  
 .skip-link:focus{top:12px;box-shadow:0 4px 20px rgba(255,184,74,.5);outline:3px solid var(--ink);outline-offset:3px}
+.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 </style></head><body>
 <a href="#main" class="skip-link">Skip to main content</a>
 <header>
@@ -43,7 +44,8 @@ footer{color:var(--mut);font-size:.9rem}
 Your browser does not support the video tag.</video><style>video:focus-visible{outline:2px solid var(--acc);outline-offset:4px}</style>
 <figcaption style="color:var(--mut);font-size:.9rem;margin-top:8px">2-minute tour: 17 characters, 12 moves, one rig. Narration and backgrounds generated on GPU for pennies; every animation rendered on CPU.</figcaption></figure>
 <div class="moves" id="moves" role="group" aria-label="Move"></div>
-<div class="grid" id="grid"></div>
+<div class="grid" id="grid" role="region" aria-live="polite" aria-label="Character gallery"></div>
+<div id="status" role="status" aria-live="polite" class="visually-hidden"></div>
 <h2>Add your own character</h2>
 <pre>{ "name": "giant",
   "body": { "legS": 1.35, "torsoS": 1.3, "armS": 1.4, "headS": 0.9, "thick": 1.5, "widthS": 1.3 },
@@ -66,6 +68,8 @@ const $=s=>document.querySelector(s);let CH={},IDX=[];
 const moves=()=>[...new Set(IDX.map(i=>i.move))];
 function show(m){history.replaceState(null,'','#'+m);
   document.querySelectorAll('#moves button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m===m));
+  const count=Object.keys(CH).length;
+  $('#status').textContent=`Showing ${count} character${count!==1?'s':''} performing ${m.replace(/-/g,' ')}`;
   $('#grid').innerHTML=Object.keys(CH).map(c=>{const b=CH[c].body;
     return `<div class="card"><img loading="lazy" alt="${c} doing ${m}" src="media/${c}-${m}.gif"><h3>${c}</h3><code>${b?Object.entries(b).map(([k,v])=>k+' '+v).join(' · '):'stock body'}</code></div>`}).join('')}
 Promise.all([fetch('media/index.json').then(r=>r.json()),fetch('media/chars.json').then(r=>r.json())]).then(([i,c])=>{IDX=i;CH=c;
