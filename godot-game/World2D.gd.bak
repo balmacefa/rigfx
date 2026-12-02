@@ -77,6 +77,8 @@ var spawn_point := Vector2(-120.0, FLOOR_Y - 80.0)
 # --- hero finite state machine (idle/run/jump/fall/shoot/hurt/talk) --------
 const SHOOT_STATE_TIME := 0.18
 const HURT_STATE_TIME := 0.28
+const HARD_LAND_SPEED := 420.0
+const HERO_SCALE := 0.6
 var fsm: StateMachine
 var input_x := 0.0
 var on_floor := false
@@ -84,6 +86,13 @@ var jump_pressed_edge := false
 var fire_pressed_edge := false
 var talk_pressed_edge := false
 var talk_key_prev := false
+var did_jump_this_frame := false
+var pre_slide_vel_y := 0.0
+
+# --- hero visual juice (squash/stretch/turn), driven by tweens on these ----
+var hero_squash_x := 1.0
+var hero_squash_y := 1.0
+var hero_facing_scale := 1.0
 
 # --- yarn-style dialogue -----------------------------------------------------
 const TALK_RANGE := 54.0
@@ -156,28 +165,41 @@ class HeroState:
 		return true
 	func allows_action() -> bool:
 		return true
+	# faces the hero towards the movement/aim direction, turning with a
+	# scale.x tween (through zero) instead of an instant flip_h mirror.
 	func _face_and_flip() -> void:
+		var aim_x: float = game.aim_dir.x
+		var desired: float = game.facing_x
 		if absf(game.input_x) > 0.01:
-			game.facing_x = signf(game.input_x)
-		game.hero.flip_h = game.facing_x < 0.0
-	func _pose(frame_frac: float, speed_scale: float) -> void:
-		var hero: AnimatedSprite2D = game.hero
-		hero.speed_scale = speed_scale
-		var n := hero.sprite_frames.get_frame_count("run")
-		if n > 0:
-			hero.frame = clampi(int(float(n - 1) * frame_frac), 0, n - 1)
+			desired = signf(game.input_x)
+		elif absf(aim_x) > 0.01:
+			desired = signf(aim_x)
+		if desired != 0.0 and desired != game.facing_x:
+			game.facing_x = desired
+			game._start_turn_tween(desired)
+	# grounded<->air one-shot jump feed: coyote-time + jump-buffer are resolved
+	# once in _physics_process and exposed here so ANY state can react to it.
+	func _maybe_enter_jump() -> bool:
+		if game.did_jump_this_frame:
+			machine.transition_to(&"jump", {})
+			return true
+		return false
+	# shared grounded-landing juice: squash + dust + optional camera shake.
+	func _land(target: StringName) -> void:
+		game._hero_land_squash(absf(game.pre_slide_vel_y) >= game.HARD_LAND_SPEED)
+		machine.transition_to(target, {})
+	func _grounded_target() -> StringName:
+		return (&"run" if absf(game.input_x) > 0.01 else &"idle")
 
 class IdleState extends HeroState:
 	func enter(_msg: Dictionary) -> void:
-		game.hero.stop()
-		_pose(0.0, 1.0)
+		game.hero.play(&"idle")
 	func physics_update(_delta: float) -> void:
 		_face_and_flip()
+		if _maybe_enter_jump():
+			return
 		if not game.on_floor:
 			machine.transition_to(&"fall", {})
-			return
-		if game.jump_pressed_edge:
-			machine.transition_to(&"jump", {})
 			return
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
 			machine.transition_to(&"shoot", {"return_state": &"idle"})
@@ -187,15 +209,13 @@ class IdleState extends HeroState:
 
 class RunState extends HeroState:
 	func enter(_msg: Dictionary) -> void:
-		game.hero.play("run")
+		game.hero.play(&"run")
 	func physics_update(_delta: float) -> void:
 		_face_and_flip()
-		game.hero.speed_scale = 1.4
+		if _maybe_enter_jump():
+			return
 		if not game.on_floor:
 			machine.transition_to(&"fall", {})
-			return
-		if game.jump_pressed_edge:
-			machine.transition_to(&"jump", {})
 			return
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
 			machine.transition_to(&"shoot", {"return_state": &"run"})
@@ -205,29 +225,30 @@ class RunState extends HeroState:
 
 class JumpState extends HeroState:
 	func enter(_msg: Dictionary) -> void:
-		game.hero.stop()
-		_pose(0.15, 1.0)
+		game.hero.play(&"jump")
+		game._hero_jump_squash()
 	func physics_update(_delta: float) -> void:
 		_face_and_flip()
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
 			machine.transition_to(&"shoot", {"return_state": &"jump"})
 			return
 		if game.on_floor:
-			machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+			_land(_grounded_target())
 		elif game.player.velocity.y >= 0.0:
 			machine.transition_to(&"fall", {})
 
 class FallState extends HeroState:
 	func enter(_msg: Dictionary) -> void:
-		game.hero.stop()
-		_pose(0.85, 1.0)
+		game.hero.play(&"fall")
 	func physics_update(_delta: float) -> void:
 		_face_and_flip()
+		if _maybe_enter_jump():
+			return
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
 			machine.transition_to(&"shoot", {"return_state": &"fall"})
 			return
 		if game.on_floor:
-			machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+			_land(_grounded_target())
 
 class ShootState extends HeroState:
 	var timer := 0.0
@@ -235,8 +256,12 @@ class ShootState extends HeroState:
 	func enter(msg: Dictionary) -> void:
 		return_state = msg.get("return_state", &"idle")
 		timer = game.SHOOT_STATE_TIME
+		var dir: Vector2 = game.aim_dir
 		game._fire_beam()
-		_pose(0.5, 1.0)
+		game._hero_shoot_recoil(dir)
+		game._spawn_muzzle_flash(game.player.global_position + dir * 20.0 + Vector2(0.0, -6.0), dir)
+		game._hero_shoot_pop()
+		game.hero.play(&"shoot")
 		game.hero.modulate = Color(1.3, 1.3, 1.6)
 	func exit() -> void:
 		game.hero.modulate = Color(1, 1, 1)
@@ -244,13 +269,18 @@ class ShootState extends HeroState:
 		_face_and_flip()
 		timer -= delta
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			var dir: Vector2 = game.aim_dir
 			game._fire_beam()
+			game._hero_shoot_recoil(dir)
+			game._spawn_muzzle_flash(game.player.global_position + dir * 20.0 + Vector2(0.0, -6.0), dir)
+			game._hero_shoot_pop()
 			timer = game.SHOOT_STATE_TIME
-		if timer <= 0.0:
+		var finished: bool = timer <= 0.0 and not game.hero.is_playing()
+		if finished or timer <= -0.4:
 			if not game.on_floor:
 				machine.transition_to(&"fall", {})
 			else:
-				machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+				machine.transition_to(_grounded_target(), {})
 
 class HurtState extends HeroState:
 	var timer := 0.0
@@ -260,8 +290,9 @@ class HurtState extends HeroState:
 		return false
 	func enter(msg: Dictionary) -> void:
 		timer = game.HURT_STATE_TIME
-		game.hero.stop()
-		_pose(0.0, 1.0)
+		game.hero.play(&"hurt")
+		game._hero_hurt_flash()
+		game._hitstop(0.05)
 		var kdir: float = msg.get("dir", -game.facing_x)
 		game.player.velocity = Vector2(kdir * 220.0, -180.0)
 	func physics_update(delta: float) -> void:
@@ -278,8 +309,7 @@ class TalkState extends HeroState:
 	func allows_action() -> bool:
 		return false
 	func enter(_msg: Dictionary) -> void:
-		game.hero.stop()
-		_pose(0.0, 1.0)
+		game.hero.play(&"idle")
 		game.player.velocity = Vector2.ZERO
 	func physics_update(_delta: float) -> void:
 		game.player.velocity = Vector2.ZERO
@@ -484,40 +514,81 @@ func _ready() -> void:
 	if http.request(WORLD_URL) != OK:
 		_build(_defaults())
 
+# applies the tweened squash/stretch + turn-flip floats onto the hero sprite
+# every rendered frame, so any number of overlapping tweens can drive them
+# without fighting each other over AnimatedSprite2D.scale directly.
+func _process(_delta: float) -> void:
+	if is_instance_valid(hero):
+		hero.scale = Vector2(HERO_SCALE * hero_facing_scale * hero_squash_x, HERO_SCALE * hero_squash_y)
+
 func _col(a) -> Color:
 	if a is Array and a.size() >= 3:
 		return Color(a[0], a[1], a[2])
 	return Color(0.6, 0.6, 0.6)
 
+# slices a named clip out of the 0..16 frame range (scaled to however many
+# frames actually loaded) with its own speed + loop flag, so each hero state
+# reads as a distinct pose/animation instead of one shared 'run' cycle.
+func _add_sliced_anim(sf: SpriteFrames, frames: Array, clip: StringName, lo17: int, hi17: int, speed: float, loop: bool) -> void:
+	var n := frames.size()
+	if n == 0:
+		return
+	var ratio: float = (float(n - 1) / 16.0) if n > 1 else 0.0
+	var a: int = clampi(int(round(float(lo17) * ratio)), 0, n - 1)
+	var b: int = clampi(int(round(float(hi17) * ratio)), 0, n - 1)
+	if b < a:
+		b = a
+	sf.add_animation(clip)
+	sf.set_animation_speed(clip, speed)
+	sf.set_animation_loop(clip, loop)
+	for i in range(a, b + 1):
+		sf.add_frame(clip, frames[i] as Texture2D)
+
 func _frames_for(char_name: String) -> SpriteFrames:
 	if frame_cache.has(char_name):
 		return frame_cache[char_name]
-	var sf := SpriteFrames.new()
-	sf.add_animation("run")
-	sf.set_animation_speed("run", 14.0)
-	sf.set_animation_loop("run", true)
-	var n := 0
+	var textures: Array = []
 	for i in 17:
 		var tex := load("res://char/%s/f%d.png" % [char_name, i]) as Texture2D
 		if tex == null:
 			break
-		sf.add_frame("run", tex)
-		n += 1
-	if n == 0:
+		textures.append(tex)
+	if textures.is_empty():
 		for i in 17:
 			var t2 := load("res://char/f%d.png" % i) as Texture2D
-			if t2 == null: break
-			sf.add_frame("run", t2)
+			if t2 == null:
+				break
+			textures.append(t2)
+	var sf := SpriteFrames.new()
+	if sf.has_animation("default"):
+		sf.remove_animation("default")
+	if textures.is_empty():
+		sf.add_animation(&"idle")
+		frame_cache[char_name] = sf
+		return sf
+	# idle: small, slow breathing-ish loop on the first couple of frames
+	_add_sliced_anim(sf, textures, &"idle", 0, 2, 5.0, true)
+	# run: the full 17-frame cycle, brisk and looping
+	_add_sliced_anim(sf, textures, &"run", 0, 16, 16.0, true)
+	# jump: short rising/anticipation burst, holds its last frame once it ends
+	_add_sliced_anim(sf, textures, &"jump", 3, 5, 13.0, false)
+	# fall: a single held descending-looking frame
+	_add_sliced_anim(sf, textures, &"fall", 10, 10, 1.0, false)
+	# shoot: quick non-looping muzzle burst
+	_add_sliced_anim(sf, textures, &"shoot", 6, 9, 22.0, false)
+	# hurt: short non-looping flinch
+	_add_sliced_anim(sf, textures, &"hurt", 12, 13, 9.0, false)
 	frame_cache[char_name] = sf
 	return sf
 
 func _rigfx(char_name: String, sc := 0.55) -> AnimatedSprite2D:
 	var s := AnimatedSprite2D.new()
 	s.sprite_frames = _frames_for(char_name)
-	s.animation = "run"
+	var start_clip: StringName = (&"run" if s.sprite_frames.has_animation(&"run") else &"idle")
+	s.animation = start_clip
 	s.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	s.scale = Vector2(sc, sc)
-	s.play("run")
+	s.play(start_clip)
 	return s
 
 func _circle(radius: float, color: Color, n := 18) -> Polygon2D:
@@ -770,9 +841,8 @@ func _damage_player(amount: float, attacker_pos: Vector2 = Vector2.INF) -> void:
 		return
 	player_hp = max(0.0, player_hp - amount)
 	invuln_timer = PLAYER_INVULN_TIME
-	var flash_tw := create_tween()
-	flash_tw.tween_property(hero, "modulate", Color(1.0, 0.3, 0.3), 0.08)
-	flash_tw.tween_property(hero, "modulate", Color(1.0, 1.0, 1.0), 0.25)
+	# flash/knockback/hitstop juice all live in HurtState.enter() now, so hurt
+	# always reads the same regardless of who/what called _damage_player.
 	var kdir := -facing_x
 	if attacker_pos != Vector2.INF:
 		kdir = signf(player.global_position.x - attacker_pos.x)
@@ -787,9 +857,117 @@ func _respawn_player() -> void:
 	player.velocity = Vector2.ZERO
 	player_hp = PLAYER_MAX_HP
 	invuln_timer = PLAYER_INVULN_TIME * 2.0
+	Engine.time_scale = 1.0
+	hero.modulate = Color(1, 1, 1)
+	hero.position = Vector2.ZERO
+	hero_squash_x = 1.0
+	hero_squash_y = 1.0
+	hero_facing_scale = signf(facing_x) if facing_x != 0.0 else 1.0
+	if cam:
+		cam.offset = Vector2.ZERO
 	if fsm:
 		fsm.current_name = &""
 		fsm.transition_to(&"idle", {})
+
+# --- hero visual juice helpers (squash/stretch, turn-flip, hitstop, fx) ----
+
+func _start_turn_tween(target_sign: float) -> void:
+	var tw := create_tween()
+	tw.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN_OUT)
+	tw.tween_property(self, "hero_facing_scale", target_sign, 0.1)
+
+func _hero_jump_squash() -> void:
+	hero_squash_x = 1.0
+	hero_squash_y = 1.0
+	var tw := create_tween()
+	tw.tween_property(self, "hero_squash_y", 0.7, 0.05).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_x", 1.25, 0.05)
+	tw.tween_property(self, "hero_squash_y", 1.3, 0.12).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_x", 0.85, 0.12)
+	tw.tween_property(self, "hero_squash_y", 1.0, 0.18).set_trans(Tween.TRANS_ELASTIC).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_x", 1.0, 0.18)
+
+func _hero_land_squash(hard: bool) -> void:
+	hero_squash_x = 1.0
+	hero_squash_y = 1.0
+	var tw := create_tween()
+	tw.tween_property(self, "hero_squash_y", (0.6 if hard else 0.72), 0.06).set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_x", (1.32 if hard else 1.2), 0.06)
+	tw.tween_property(self, "hero_squash_y", 1.0, 0.16).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_x", 1.0, 0.16)
+	if is_instance_valid(player):
+		_spawn_dust_fx(player.global_position + Vector2(0.0, 16.0))
+	if hard:
+		_camera_shake(0.18, 5.0)
+
+func _hero_shoot_recoil(dir: Vector2) -> void:
+	hero.position = -dir * 4.0
+	var tw := create_tween()
+	tw.tween_property(hero, "position", Vector2.ZERO, 0.12).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+
+func _hero_shoot_pop() -> void:
+	hero_squash_x = 1.12
+	hero_squash_y = 0.9
+	var tw := create_tween()
+	tw.tween_property(self, "hero_squash_x", 1.0, 0.1).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_OUT)
+	tw.parallel().tween_property(self, "hero_squash_y", 1.0, 0.1)
+
+func _hero_hurt_flash() -> void:
+	hero.modulate = Color(2.0, 2.0, 2.0)
+	var tw := create_tween()
+	tw.tween_property(hero, "modulate", Color(1.5, 0.35, 0.35), 0.05)
+	tw.tween_property(hero, "modulate", Color(1, 1, 1), 0.2)
+
+func _hitstop(duration: float) -> void:
+	Engine.time_scale = 0.05
+	var t := get_tree().create_timer(duration, true, false, true)
+	t.timeout.connect(func() -> void: Engine.time_scale = 1.0)
+
+func _spawn_dust_fx(pos: Vector2) -> void:
+	var p := CPUParticles2D.new()
+	p.position = pos
+	p.emitting = true
+	p.one_shot = true
+	p.amount = 10
+	p.lifetime = 0.3
+	p.explosiveness = 1.0
+	p.direction = Vector2.UP
+	p.spread = 70.0
+	p.initial_velocity_min = 30.0
+	p.initial_velocity_max = 90.0
+	p.scale_amount_min = 1.0
+	p.scale_amount_max = 1.8
+	p.color = Color(0.85, 0.8, 0.7, 0.6)
+	p.gravity = Vector2(0.0, 140.0)
+	world_layer.add_child(p)
+	var t := Timer.new()
+	t.wait_time = p.lifetime + 0.25
+	t.one_shot = true
+	p.add_child(t)
+	t.timeout.connect(p.queue_free)
+	t.start()
+
+func _spawn_muzzle_flash(pos: Vector2, dir: Vector2) -> void:
+	var p := _circle(8.0, Color(1.0, 1.0, 0.6, 0.9), 10)
+	p.position = pos
+	p.rotation = dir.angle()
+	world_layer.add_child(p)
+	var tw := create_tween()
+	tw.tween_property(p, "scale", Vector2(2.0, 2.0), 0.08)
+	tw.parallel().tween_property(p, "modulate:a", 0.0, 0.08)
+	tw.tween_callback(p.queue_free)
+
+func _camera_shake(duration: float, strength: float) -> void:
+	if cam == null:
+		return
+	var tw := create_tween()
+	var steps: int = maxi(1, int(duration / 0.02))
+	for i in steps:
+		var falloff: float = 1.0 - (float(i) / float(steps))
+		var s: float = strength * falloff
+		var off := Vector2(rng.randf_range(-s, s), rng.randf_range(-s, s))
+		tw.tween_property(cam, "offset", off, 0.02)
+	tw.tween_property(cam, "offset", Vector2.ZERO, 0.02)
 
 func _fire_beam() -> void:
 	beam_cd = BEAM_COOLDOWN
@@ -925,7 +1103,7 @@ func _build(data: Dictionary) -> void:
 	rng.seed = int(data.get("seed", 1337))
 	if data.has("hero"):
 		hero.sprite_frames = _frames_for(String(data["hero"]))
-		hero.animation = "run"
+		hero.play(&"idle")
 	var ents = data.get("entities", [])
 	for idx in min(ents.size(), 40):
 		if ents[idx] is Dictionary: _entity(ents[idx], size)
@@ -1155,6 +1333,7 @@ func _physics_process(delta: float) -> void:
 	fire_pressed_edge = fire_pressed and not move_locked
 	talk_pressed_edge = talk_pressed
 
+	did_jump_this_frame = false
 	if talk_active:
 		player.velocity = Vector2.ZERO
 		on_floor = player.is_on_floor()
@@ -1174,10 +1353,14 @@ func _physics_process(delta: float) -> void:
 		vel.y += GRAVITY * delta
 		if vel.y > MAX_FALL_SPEED:
 			vel.y = MAX_FALL_SPEED
+		# coyote-time + jump-buffer resolve into one authoritative jump trigger
+		# here; every grounded/airborne hero state reacts to did_jump_this_frame
+		# instead of re-deriving its own (laggier) jump condition.
 		if jump_buffer_timer > 0.0 and coyote_timer > 0.0:
 			vel.y = JUMP_VELOCITY
 			jump_buffer_timer = 0.0
 			coyote_timer = 0.0
+			did_jump_this_frame = true
 		if jump_released and vel.y < 0.0:
 			vel.y *= JUMP_CUT_MULT
 
@@ -1187,6 +1370,7 @@ func _physics_process(delta: float) -> void:
 				vel.x = target_speed
 			else:
 				vel.x = lerp(vel.x, target_speed, AIR_CONTROL)
+		pre_slide_vel_y = vel.y
 		player.velocity = vel
 		player.move_and_slide()
 
@@ -1242,7 +1426,9 @@ func _physics_process(delta: float) -> void:
 			slash_node.rotation = facing.angle()
 	elif attack_fx_timer > 0.0:
 		slash_node = _diamond(26.0, Color(1.0, 1.0, 0.8, 0.85))
-		hero.add_child(slash_node)
+		# parented to the player body (not hero), so the hero's squash/turn scale
+		# tweens never double-flip or double-scale the slash effect.
+		player.add_child(slash_node)
 	_update_beams(delta)
 
 	# --- enemy AI + dynamic spawning ---
