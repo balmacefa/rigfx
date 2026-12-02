@@ -93,6 +93,20 @@ footer{color:var(--mut);font-size:.9rem}
 .lb-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 18px;border-top:1px solid var(--border);color:var(--mut);font-size:.82rem}
 @media(max-width:680px){.lightbox{width:94vw;max-width:94vw}.lb-stage{padding:12px;min-height:180px}.lb-nav{width:36px;height:36px;font-size:1.1rem}.lb-prev{left:6px}.lb-next{right:6px}.lb-top{padding:12px 14px}.lb-foot{padding:8px 14px}}
 .skip-link:focus{top:12px;box-shadow:0 4px 20px rgba(255,184,74,.5);outline:3px solid var(--ink);outline-offset:3px}
+/* rigfx-feature:stats shipped */
+.stats-band{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:0 0 30px;padding:0;list-style:none}
+.stats-band .stat{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px 18px;text-align:center;transition:transform .2s ease,box-shadow .2s ease,border-color .2s ease;opacity:0;transform:translateY(14px)}
+.stats-band.is-visible .stat{animation:statIn .5s ease-out forwards}
+.stats-band.is-visible .stat:nth-child(2){animation-delay:.08s}
+.stats-band.is-visible .stat:nth-child(3){animation-delay:.16s}
+@keyframes statIn{to{opacity:1;transform:translateY(0)}}
+.stats-band .stat:hover{transform:translateY(-3px);box-shadow:0 8px 24px var(--shadow);border-color:var(--acc)}
+.stats-band .stat-num{font-size:2.4rem;font-weight:700;color:var(--acc);line-height:1.1;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.stats-band .stat-num::after{content:attr(data-suffix)}
+.stats-band .stat-label{margin-top:.4em;color:var(--mut);font-size:.88rem;text-transform:uppercase;letter-spacing:.06em;font-weight:600}
+.stats-band .stat-note{display:block;margin-top:.5em;color:var(--mut);font-size:.78rem;letter-spacing:0;text-transform:none;font-weight:400}
+@media(max-width:680px){.stats-band{grid-template-columns:1fr;gap:12px;margin:0 0 24px}.stats-band .stat{padding:18px 16px}.stats-band .stat-num{font-size:2rem}}
+@media (prefers-reduced-motion: reduce){.stats-band .stat{animation:none!important;opacity:1;transform:none}}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 </style></head><body>
 <a href="#main" class="skip-link">Skip to main content</a>
@@ -104,6 +118,24 @@ footer{color:var(--mut);font-size:.9rem}
 <p class="lead" style="margin-top:1.5em;padding-top:1.5em;border-top:1px solid rgba(154,149,179,0.15);font-size:0.95rem;font-style:italic"><span lang="es">Una animación, cualquier cuerpo: define las proporciones en un JSON y reutiliza todos los movimientos.</span></p>
 </header>
 <main id="main">
+<!-- rigfx-feature:stats shipped -->
+<div class="stats-band" id="stats-band" role="group" aria-label="Project stats">
+  <div class="stat">
+    <div class="stat-num" id="stat-chars" data-value="0">0</div>
+    <div class="stat-label">Characters</div>
+    <span class="stat-note">rigged &amp; ready</span>
+  </div>
+  <div class="stat">
+    <div class="stat-num" id="stat-moves" data-value="0">0</div>
+    <div class="stat-label">Moves</div>
+    <span class="stat-note">shared across every body</span>
+  </div>
+  <div class="stat">
+    <div class="stat-num" id="stat-anims" data-value="0" data-suffix="+">0</div>
+    <div class="stat-label">Animations</div>
+    <span class="stat-note">rendered, pixel-perfect</span>
+  </div>
+</div>
 <figure style="margin:0 0 28px"><video controls playsinline preload="metadata" poster="media/rigfx-demo-poster.jpg" style="width:100%;border-radius:14px;display:block;background:#000">
 <source src="https://balmacefa.github.io/rigfx/media/rigfx-demo.mp4" type="video/mp4">
 Your browser does not support the video tag.</video><style>video:focus-visible{outline:2px solid var(--acc);outline-offset:4px}</style>
@@ -349,6 +381,92 @@ fetch('https://n8n-public.balmacefa.com/webhook/rigfx-autopilot').then(function(
     try{stored=localStorage.getItem(KEY);}catch(err){stored=null;}
     if(!stored){apply(e.matches?'light':'dark');}
   }
+})();
+</script>
+<script>
+/* rigfx-feature:stats shipped */
+(function(){
+  var band=document.getElementById('stats-band');
+  if(!band)return;
+  var numEls=[].slice.call(band.querySelectorAll('.stat-num'));
+  var reduceMotion=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var started=false;
+
+  function fmt(n){return Math.round(n).toLocaleString('en-US');}
+
+  function animateTo(el,target,duration){
+    if(reduceMotion||!target){el.textContent=fmt(target);return;}
+    var start=null;
+    var from=0;
+    function easeOutExpo(t){return t===1?1:1-Math.pow(2,-10*t);}
+    function step(ts){
+      if(start===null)start=ts;
+      var p=Math.min(1,(ts-start)/duration);
+      var eased=easeOutExpo(p);
+      el.textContent=fmt(from+(target-from)*eased);
+      if(p<1)requestAnimationFrame(step);
+      else el.textContent=fmt(target);
+    }
+    requestAnimationFrame(step);
+  }
+
+  function startCountUp(){
+    if(started)return;
+    started=true;
+    band.classList.add('is-visible');
+    numEls.forEach(function(el,i){
+      var target=Number(el.getAttribute('data-value'))||0;
+      animateTo(el,target,1100+i*150);
+    });
+  }
+
+  function computeStats(idx,chars){
+    var charsFromIndex={};
+    var movesSet={};
+    (idx||[]).forEach(function(row){
+      if(row.char)charsFromIndex[row.char]=true;
+      if(row.move)movesSet[row.move]=true;
+    });
+    var charCount=Object.keys(chars||{}).length||Object.keys(charsFromIndex).length;
+    var moveCount=Object.keys(movesSet).length;
+    var animCount=(idx||[]).length;
+    return {chars:charCount,moves:moveCount,anims:animCount};
+  }
+
+  function setTargets(stats){
+    var elChars=document.getElementById('stat-chars');
+    var elMoves=document.getElementById('stat-moves');
+    var elAnims=document.getElementById('stat-anims');
+    if(elChars)elChars.setAttribute('data-value',stats.chars);
+    if(elMoves)elMoves.setAttribute('data-value',stats.moves);
+    if(elAnims)elAnims.setAttribute('data-value',stats.anims);
+  }
+
+  var observer=('IntersectionObserver' in window)?new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){
+      if(entry.isIntersecting){
+        startCountUp();
+        observer.unobserve(entry.target);
+      }
+    });
+  },{threshold:0.35}):null;
+
+  Promise.all([
+    fetch('media/index.json').then(function(r){return r.json();}),
+    fetch('media/chars.json').then(function(r){return r.json();})
+  ]).then(function(res){
+    setTargets(computeStats(res[0],res[1]));
+    if(observer){
+      observer.observe(band);
+      // In case the band is already in view on load (e.g. tall viewport), check once.
+      var rect=band.getBoundingClientRect();
+      if(rect.top<window.innerHeight&&rect.bottom>0)startCountUp();
+    }else{
+      startCountUp();
+    }
+  }).catch(function(){
+    band.setAttribute('aria-busy','false');
+  });
 })();
 </script>
 </body></html>
