@@ -77,6 +77,19 @@ var door_pos := Vector2.ZERO
 var door_open := false
 var energy_tanks: Array[Node2D] = []
 
+# --- morph ball: shrink to roll through a 1-tile crawl gap (classic Metroid
+# ability-gate). Rolling is movement-only (no shooting/jumping while balled) -
+# routed through the hero FSM as its own 'morph' state. -------------------
+const NORMAL_HEIGHT := 34.0
+const MORPH_HEIGHT := 16.0
+const MORPH_SPEED := 150.0
+var has_morph_ball := false
+var morph_key_prev := false
+var player_col: CollisionShape2D
+var player_shape: RectangleShape2D
+var ball_visual: Polygon2D
+var morph_pickups: Array[Node2D] = []
+
 # --- combat / AI system -----------------------------------------------------
 const ATTACK_COOLDOWN := 0.4
 const ATTACK_RANGE := 54.0
@@ -163,6 +176,8 @@ Guide: Anything else you want to know?
     <<jump Bye>>
 -> What's that sealed door for?
     <<jump DoorTip>>
+-> What's with that low crawl gap?
+    <<jump MorphTip>>
 -> That's all, thanks!
     <<jump Bye>>
 ===
@@ -172,6 +187,15 @@ title: DoorTip
 Guide: That door is missile-locked - a beam alone won't crack it.
 Guide: Find the glowing Missile pickup in this room, then fire with Shift.
 Guide: Beyond it lies a deeper, hostile chamber. Energy tanks hide down there too.
+<<jump Bye>>
+===
+
+title: MorphTip
+---
+Guide: See that glowing blue orb? That's a Morph Ball.
+Guide: Grab it, then press S or Down to curl up and roll.
+Guide: Balled up you can squeeze through gaps no biped could fit through.
+Guide: There's a cramped tunnel further down the room hiding an energy tank.
 <<jump Bye>>
 ===
 
@@ -337,6 +361,19 @@ class HurtState extends HeroState:
 				machine.transition_to(&"fall", {})
 			else:
 				machine.transition_to(&"idle", {})
+
+class MorphState extends HeroState:
+	# movement-only: rolling is allowed, but no shooting/melee/missiles and no
+	# jumping while balled up (matches vanilla Metroid before Spring Ball).
+	func allows_action() -> bool:
+		return false
+	func enter(_msg: Dictionary) -> void:
+		game._set_morph(true)
+	func exit() -> void:
+		game._set_morph(false)
+	func physics_update(_delta: float) -> void:
+		if is_instance_valid(game.ball_visual):
+			game.ball_visual.rotation += game.player.velocity.x * _delta * 0.05
 
 class TalkState extends HeroState:
 	func allows_movement() -> bool:
@@ -687,6 +724,16 @@ func _spawn_missile_pickup(pos: Vector2) -> void:
 	_wlabel(pos + Vector2(0.0, -28.0), "MISSILE", Color(1.0, 0.7, 0.35))
 	missile_pickups.append(node)
 
+func _spawn_morph_pickup(pos: Vector2) -> void:
+	var glow := _circle(20.0, Color(0.5, 0.95, 1.0, 0.25), 14)
+	glow.position = pos
+	world_layer.add_child(glow)
+	var node := _circle(12.0, Color(0.4, 0.9, 1.0), 12)
+	node.position = pos
+	world_layer.add_child(node)
+	_wlabel(pos + Vector2(0.0, -28.0), "MORPH BALL", Color(0.55, 0.95, 1.0))
+	morph_pickups.append(node)
+
 func _spawn_energy_tank(pos: Vector2) -> void:
 	var node := _box(20.0, 26.0, Color(0.3, 1.0, 0.4))
 	node.position = pos
@@ -732,6 +779,7 @@ func _build_room(biome: Color) -> void:
 	solid_rects.clear()
 	missile_pickups.clear()
 	energy_tanks.clear()
+	morph_pickups.clear()
 	current_biome = biome
 	room_right_limit = ROOM_RIGHT
 	var floor_col := biome.darkened(0.15)
@@ -750,6 +798,15 @@ func _build_room(biome: Color) -> void:
 	_add_static_rect(Rect2(Vector2(1550.0, 260.0), Vector2(260.0, 20.0)), ledge_col, true)
 	# missile ability pickup, sitting on the stair arc -> first upgrade
 	_spawn_missile_pickup(Vector2(540.0, 240.0))
+	# morph ball pickup, sitting in the open near the start -> second upgrade,
+	# used immediately below to gate a low crawl tunnel further down the room
+	_spawn_morph_pickup(Vector2(90.0, FLOOR_Y - 20.0))
+	# a low ceiling slab over the floor creates a 1-tile crawl gap that a
+	# normal-height body cannot pass through - only a morphed ball fits -
+	# gating an energy tank stashed inside the tunnel (ability-gated reward)
+	_add_static_rect(Rect2(Vector2(1950.0, FLOOR_Y - 340.0), Vector2(150.0, 340.0 - (NORMAL_HEIGHT - MORPH_HEIGHT) - 6.0)), ledge_col.darkened(0.1), false)
+	_wlabel(Vector2(2025.0, FLOOR_Y - 360.0), "CRAWL GAP", Color(0.6, 0.95, 1.0))
+	_spawn_energy_tank(Vector2(2025.0, FLOOR_Y - 32.0))
 	# left containment wall; the right wall doubles as a MISSILE-GATED DOOR,
 	# shot open with the missile ability to reveal room 2 (see _open_room2)
 	_add_static_rect(Rect2(Vector2(ROOM_LEFT - 140.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
@@ -1268,11 +1325,16 @@ func _setup_player() -> void:
 	player = CharacterBody2D.new()
 	var col := CollisionShape2D.new()
 	var cs := RectangleShape2D.new()
-	cs.size = Vector2(18.0, 34.0)
+	cs.size = Vector2(18.0, NORMAL_HEIGHT)
 	col.shape = cs
 	player.add_child(col)
+	player_col = col
+	player_shape = cs
 	hero = _rigfx("mantis", 0.6)
 	player.add_child(hero)
+	ball_visual = _circle(9.0, Color(0.5, 0.95, 1.0), 12)
+	ball_visual.visible = false
+	player.add_child(ball_visual)
 	player.global_position = spawn_point
 	add_child(player)
 	cam = Camera2D.new()
@@ -1288,8 +1350,40 @@ func _setup_player() -> void:
 	fsm.add_state(&"fall", FallState.new(self, fsm))
 	fsm.add_state(&"shoot", ShootState.new(self, fsm))
 	fsm.add_state(&"hurt", HurtState.new(self, fsm))
+	fsm.add_state(&"morph", MorphState.new(self, fsm))
 	fsm.add_state(&"talk", TalkState.new(self, fsm))
 	fsm.start(&"idle")
+
+# toggles the morph-ball collision footprint + visuals; feet stay planted on
+# the ground because the shrunk shape's center is offset down by half the
+# height delta instead of shrinking from the middle outward.
+func _set_morph(active: bool) -> void:
+	if active:
+		player_shape.size.y = MORPH_HEIGHT
+		player_col.position.y = (NORMAL_HEIGHT - MORPH_HEIGHT) * 0.5
+		hero.visible = false
+		ball_visual.visible = true
+	else:
+		player_shape.size.y = NORMAL_HEIGHT
+		player_col.position.y = 0.0
+		hero.visible = true
+		ball_visual.visible = false
+
+# an unmorph is refused if a normal-height body would clip into a ceiling
+# right above the ball's current spot.
+func _can_unmorph() -> bool:
+	var p := player.global_position
+	var test := Rect2(p.x - 8.0, p.y - NORMAL_HEIGHT * 0.5 + 2.0, 16.0, NORMAL_HEIGHT - 4.0)
+	for r in solid_rects:
+		if r.intersects(test):
+			return false
+	return true
+
+# which state to drop back into once the ball pops back open
+func _grounded_or_fall() -> StringName:
+	if not on_floor:
+		return &"fall"
+	return &"run" if absf(input_x) > 0.01 else &"idle"
 
 func _setup_hud() -> void:
 	var cl := CanvasLayer.new()
@@ -1498,7 +1592,8 @@ func _physics_process(delta: float) -> void:
 		# coyote-time + jump-buffer resolve into one authoritative jump trigger
 		# here; every grounded/airborne hero state reacts to did_jump_this_frame
 		# instead of re-deriving its own (laggier) jump condition.
-		if jump_buffer_timer > 0.0 and coyote_timer > 0.0:
+		var is_morphed := fsm.current_name == &"morph"
+		if jump_buffer_timer > 0.0 and coyote_timer > 0.0 and not is_morphed:
 			vel.y = JUMP_VELOCITY
 			jump_buffer_timer = 0.0
 			coyote_timer = 0.0
@@ -1507,7 +1602,7 @@ func _physics_process(delta: float) -> void:
 			vel.y *= JUMP_CUT_MULT
 
 		if not move_locked:
-			var target_speed := input_x * MOVE_SPEED
+			var target_speed := input_x * (MORPH_SPEED if is_morphed else MOVE_SPEED)
 			if on_floor:
 				vel.x = target_speed
 			else:
@@ -1540,7 +1635,28 @@ func _physics_process(delta: float) -> void:
 		if pp.distance_to(c.global_position) < 26.0:
 			c.queue_free(); coins.remove_at(i); score += 1
 
-	# --- ability pickups: missile launcher + energy tanks ---
+	# --- morph-ball toggle: press Down/S to ball up (grounded, idle/run only)
+	# and again to unmorph, if the ceiling overhead allows it ---
+	var morph_held := Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN)
+	var morph_pressed := morph_held and not morph_key_prev
+	morph_key_prev = morph_held
+	if morph_pressed and not dialogue_active:
+		if fsm.current_name == &"morph":
+			if _can_unmorph():
+				fsm.transition_to(_grounded_or_fall(), {})
+		elif has_morph_ball and on_floor and (fsm.current_name == &"idle" or fsm.current_name == &"run"):
+			fsm.transition_to(&"morph", {})
+
+	# --- ability pickups: morph ball, missile launcher + energy tanks ---
+	for i in range(morph_pickups.size() - 1, -1, -1):
+		var mo := morph_pickups[i]
+		if not is_instance_valid(mo):
+			morph_pickups.remove_at(i); continue
+		if pp.distance_to(mo.global_position) < 28.0:
+			mo.queue_free(); morph_pickups.remove_at(i)
+			has_morph_ball = true
+			if banner:
+				banner.text = "Morph Ball acquired! Press Down/S to roll through tight crawl gaps."
 	for i in range(missile_pickups.size() - 1, -1, -1):
 		var mp := missile_pickups[i]
 		if not is_instance_valid(mp):
@@ -1568,7 +1684,10 @@ func _physics_process(delta: float) -> void:
 	invuln_timer = max(0.0, invuln_timer - delta)
 	beam_cd = max(0.0, beam_cd - delta)
 	missile_cd = max(0.0, missile_cd - delta)
-	if not move_locked:
+	# actions (melee/missile/aim) are gated on allows_action(), separately from
+	# allows_movement() - lets the morph-ball roll (movement ok) while still
+	# blocking combat, same way vanilla Metroid can't shoot while balled up.
+	if fsm.current.allows_action():
 		var attack_pressed := Input.is_key_pressed(KEY_X) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 		if attack_pressed and not attack_pressed_prev and attack_cd <= 0.0:
 			_try_attack()
@@ -1591,6 +1710,8 @@ func _physics_process(delta: float) -> void:
 	else:
 		attack_pressed_prev = false
 		missile_pressed_prev = false
+		if fsm.current_name == &"morph":
+			aim_dir = Vector2(facing_x, 0.0)
 	var facing := Vector2(facing_x, 0.0)
 	if is_instance_valid(slash_node):
 		slash_node.visible = attack_fx_timer > 0.0
@@ -1614,4 +1735,5 @@ func _physics_process(delta: float) -> void:
 
 	var missile_hud := ("%d/%d" % [missile_count, MISSILE_MAX]) if has_missiles else "LOCKED"
 	var door_hud := "OPEN" if door_open else "SEALED"
-	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, door_hud, kills, enemies.size()]
+	var morph_hud := ("BALL" if fsm.current_name == &"morph" else "ready") if has_morph_ball else "LOCKED"
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile - S/Down morph ball\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   morph %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, morph_hud, door_hud, kills, enemies.size()]
