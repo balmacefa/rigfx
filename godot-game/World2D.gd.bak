@@ -52,16 +52,41 @@ var beam_cd := 0.0
 var beam_pressed_prev := false
 var beams: Array[Dictionary] = []
 
+# --- missiles: 2nd ranged ability, gates the sealed door + 1-shots tougher
+# foes for more dmg than the beam, limited ammo refilled by pickups ---------
+const MISSILE_SPEED := 900.0
+const MISSILE_COOLDOWN := 0.55
+const MISSILE_DAMAGE := 60.0
+const MISSILE_LIFETIME := 1.2
+const MISSILE_MAX := 5
+var has_missiles := false
+var missile_count := 0
+var missile_cd := 0.0
+var missile_pressed_prev := false
+var missiles: Array[Dictionary] = []
+var missile_pickups: Array[Node2D] = []
+
+# --- ability-gated door + 2nd room + energy tanks (metroidvania structure) -
+const ROOM2_RIGHT := 3400.0
+const ENERGY_TANK_BONUS := 50.0
+var room_right_limit := 0.0
+var current_biome := Color(0.33, 0.3, 0.42)
+var right_wall_body: StaticBody2D
+var door_node: Node2D
+var door_pos := Vector2.ZERO
+var door_open := false
+var energy_tanks: Array[Node2D] = []
+
 # --- combat / AI system -----------------------------------------------------
 const ATTACK_COOLDOWN := 0.4
 const ATTACK_RANGE := 54.0
 const ATTACK_DAMAGE := 32.0
-const PLAYER_MAX_HP := 100.0
 const PLAYER_INVULN_TIME := 0.7
 const SPAWN_INTERVAL := 14.0
 const MAX_ENEMIES := 10
 
-var player_hp := PLAYER_MAX_HP
+var player_max_hp := 100.0
+var player_hp := player_max_hp
 var invuln_timer := 0.0
 var attack_cd := 0.0
 var attack_fx_timer := 0.0
@@ -136,8 +161,18 @@ Guide: Anything else you want to know?
 -> What about melee attacks?
     Guide: Press X, or click, to slash anything that gets too close.
     <<jump Bye>>
+-> What's that sealed door for?
+    <<jump DoorTip>>
 -> That's all, thanks!
     <<jump Bye>>
+===
+
+title: DoorTip
+---
+Guide: That door is missile-locked - a beam alone won't crack it.
+Guide: Find the glowing Missile pickup in this room, then fire with Shift.
+Guide: Beyond it lies a deeper, hostile chamber. Energy tanks hide down there too.
+<<jump Bye>>
 ===
 
 title: Bye
@@ -626,7 +661,7 @@ func _wlabel(pos: Vector2, text: String, color: Color) -> void:
 
 # --- room / platform construction -------------------------------------------
 
-func _add_static_rect(rect: Rect2, color: Color, is_ground: bool) -> void:
+func _add_static_rect(rect: Rect2, color: Color, is_ground: bool) -> StaticBody2D:
 	var body := StaticBody2D.new()
 	body.position = rect.position + rect.size * 0.5
 	var col := CollisionShape2D.new()
@@ -640,12 +675,65 @@ func _add_static_rect(rect: Rect2, color: Color, is_ground: bool) -> void:
 	solid_rects.append(rect)
 	if is_ground:
 		ground_rects.append(rect)
+	return body
+
+func _spawn_missile_pickup(pos: Vector2) -> void:
+	var glow := _circle(22.0, Color(1.0, 0.6, 0.2, 0.25), 14)
+	glow.position = pos
+	world_layer.add_child(glow)
+	var node := _diamond(14.0, Color(1.0, 0.55, 0.15))
+	node.position = pos
+	world_layer.add_child(node)
+	_wlabel(pos + Vector2(0.0, -28.0), "MISSILE", Color(1.0, 0.7, 0.35))
+	missile_pickups.append(node)
+
+func _spawn_energy_tank(pos: Vector2) -> void:
+	var node := _box(20.0, 26.0, Color(0.3, 1.0, 0.4))
+	node.position = pos
+	world_layer.add_child(node)
+	_wlabel(pos + Vector2(0.0, -32.0), "ENERGY TANK", Color(0.5, 1.0, 0.6))
+	energy_tanks.append(node)
+
+# opens the missile-gated door: tears down the room-1 right wall and grows a
+# second chamber (new biome tint, a harder enemy, an energy tank reward).
+# called either live (a missile hits the door) or silently while rebuilding
+# the room after a webhook reload, if the door was already opened this run.
+func _open_room2(biome: Color, silent: bool = false) -> void:
+	door_open = true
+	if is_instance_valid(right_wall_body):
+		right_wall_body.queue_free()
+	if is_instance_valid(door_node):
+		door_node.queue_free()
+	var floor_col2 := biome.lightened(0.18).darkened(0.05)
+	var ledge_col2 := biome.lightened(0.32)
+	var gap_start := ROOM_RIGHT + 100.0
+	_add_static_rect(Rect2(Vector2(gap_start, FLOOR_Y), Vector2(ROOM2_RIGHT - gap_start + 100.0, 60.0)), floor_col2, true)
+	_add_static_rect(Rect2(Vector2(gap_start + 160.0, 300.0), Vector2(160.0, 20.0)), ledge_col2, true)
+	_add_static_rect(Rect2(Vector2(gap_start + 420.0, 220.0), Vector2(180.0, 20.0)), ledge_col2, true)
+	_add_static_rect(Rect2(Vector2(gap_start + 700.0, 320.0), Vector2(200.0, 20.0)), ledge_col2, true)
+	_add_static_rect(Rect2(Vector2(ROOM2_RIGHT + 100.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col2.darkened(0.25), false)
+	_spawn_energy_tank(Vector2(gap_start + 460.0, 190.0))
+	# mini-boss guarding the deeper chamber
+	_spawn_enemy_node({"char": "demonlord", "hp": 260.0, "damage": 16.0, "speed": 55.0,
+		"aggro": 340.0, "attack_range": 60.0, "patrol_radius": 160.0},
+		Vector2(gap_start + 760.0, FLOOR_Y - 20.0))
+	room_right_limit = ROOM2_RIGHT
+	if cam:
+		_apply_cam_limits()
+	if not silent:
+		_camera_shake(0.3, 6.0)
+		if banner:
+			banner.text = "The missile door grinds open - deeper ruins await!"
 
 func _build_room(biome: Color) -> void:
 	for c in world_layer.get_children():
 		c.queue_free()
 	ground_rects.clear()
 	solid_rects.clear()
+	missile_pickups.clear()
+	energy_tanks.clear()
+	current_biome = biome
+	room_right_limit = ROOM_RIGHT
 	var floor_col := biome.darkened(0.15)
 	var ledge_col := biome.lightened(0.1)
 	# floor split by one pit gap, to force a real jump over a hazard
@@ -658,21 +746,27 @@ func _build_room(biome: Color) -> void:
 	_add_static_rect(Rect2(Vector2(900.0, 300.0), Vector2(160.0, 20.0)), ledge_col, true)
 	# floating island over the pit, requires a running jump
 	_add_static_rect(Rect2(Vector2(1150.0, 340.0), Vector2(220.0, 20.0)), ledge_col, true)
-	# elevated ledge toward the far wall, hinting at a sealed door ahead
+	# elevated ledge toward the far wall, leading to the missile-gated door
 	_add_static_rect(Rect2(Vector2(1550.0, 260.0), Vector2(260.0, 20.0)), ledge_col, true)
-	# containment walls (no door system yet — next step of the metroidvania)
+	# missile ability pickup, sitting on the stair arc -> first upgrade
+	_spawn_missile_pickup(Vector2(540.0, 240.0))
+	# left containment wall; the right wall doubles as a MISSILE-GATED DOOR,
+	# shot open with the missile ability to reveal room 2 (see _open_room2)
 	_add_static_rect(Rect2(Vector2(ROOM_LEFT - 140.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
-	_add_static_rect(Rect2(Vector2(ROOM_RIGHT + 100.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
-	var door := _box(18.0, 70.0, Color(0.2, 0.9, 0.9, 0.85))
-	door.position = Vector2(ROOM_RIGHT + 80.0, FLOOR_Y - 35.0)
-	world_layer.add_child(door)
-	_wlabel(Vector2(ROOM_RIGHT + 80.0, FLOOR_Y - 90.0), "SEALED DOOR", Color(0.4, 1.0, 1.0))
+	right_wall_body = _add_static_rect(Rect2(Vector2(ROOM_RIGHT + 100.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
+	door_pos = Vector2(ROOM_RIGHT + 80.0, FLOOR_Y - 35.0)
+	door_node = _box(18.0, 70.0, Color(0.9, 0.55, 0.15, 0.9))
+	door_node.position = door_pos
+	world_layer.add_child(door_node)
+	_wlabel(door_pos + Vector2(0.0, -55.0), "MISSILE DOOR", Color(1.0, 0.7, 0.3))
+	if door_open:
+		_open_room2(biome, true)
 	if cam:
 		_apply_cam_limits()
 
 func _apply_cam_limits() -> void:
 	cam.limit_left = int(ROOM_LEFT - 140.0)
-	cam.limit_right = int(ROOM_RIGHT + 140.0)
+	cam.limit_right = int(room_right_limit + 140.0)
 	cam.limit_top = -2000
 	cam.limit_bottom = int(FLOOR_Y + 80.0)
 
@@ -855,7 +949,7 @@ func _damage_player(amount: float, attacker_pos: Vector2 = Vector2.INF) -> void:
 func _respawn_player() -> void:
 	player.global_position = spawn_point
 	player.velocity = Vector2.ZERO
-	player_hp = PLAYER_MAX_HP
+	player_hp = player_max_hp
 	invuln_timer = PLAYER_INVULN_TIME * 2.0
 	Engine.time_scale = 1.0
 	hero.modulate = Color(1, 1, 1)
@@ -1012,6 +1106,54 @@ func _update_beams(delta: float) -> void:
 			(node as Node2D).queue_free()
 			beams.remove_at(i)
 
+# --- missiles: stronger limited-ammo shot; also the key that unlocks the
+# missile-gated door into room 2 (classic Metroid ability-gate progression)
+func _fire_missile() -> void:
+	missile_count -= 1
+	missile_cd = MISSILE_COOLDOWN
+	var dir := aim_dir
+	var start: Vector2 = player.global_position + dir * 20.0 + Vector2(0.0, -6.0)
+	var node := _box(18.0, 8.0, Color(1.0, 0.5, 0.15))
+	node.rotation = dir.angle()
+	node.position = start
+	world_layer.add_child(node)
+	_spawn_muzzle_flash(start, dir)
+	_camera_shake(0.08, 2.0)
+	missiles.append({"node": node, "dir": dir, "t": 0.0, "pos": start})
+
+func _update_missiles(delta: float) -> void:
+	for i in range(missiles.size() - 1, -1, -1):
+		var m: Dictionary = missiles[i]
+		m["t"] = float(m["t"]) + delta
+		var pos: Vector2 = m["pos"] + (m["dir"] as Vector2) * MISSILE_SPEED * delta
+		m["pos"] = pos
+		var node = m["node"]
+		if not is_instance_valid(node):
+			missiles.remove_at(i)
+			continue
+		(node as Node2D).position = pos
+		var hit := false
+		for stat in enemies.duplicate():
+			if not is_instance_valid(stat["root"]):
+				continue
+			if pos.distance_to(stat["root"].global_position) < 30.0:
+				_damage_enemy(stat, MISSILE_DAMAGE)
+				hit = true
+				break
+		if not hit and not door_open and pos.distance_to(door_pos) < 40.0:
+			_open_room2(current_biome)
+			hit = true
+		var blocked := false
+		if not hit:
+			for r in solid_rects:
+				if r.has_point(pos):
+					blocked = true
+					break
+		if hit or blocked or float(m["t"]) > MISSILE_LIFETIME:
+			_spawn_hit_fx(pos, Color(1.0, 0.6, 0.2))
+			(node as Node2D).queue_free()
+			missiles.remove_at(i)
+
 func _try_attack() -> void:
 	attack_cd = ATTACK_COOLDOWN
 	attack_fx_timer = 0.15
@@ -1064,7 +1206,7 @@ func _spawn_wild_enemy() -> void:
 	if enemies.size() >= MAX_ENEMIES:
 		return
 	var offset := rng.randf_range(300.0, 700.0) * (1.0 if rng.randf() > 0.5 else -1.0)
-	var x := clamp(player.global_position.x + offset, ROOM_LEFT, ROOM_RIGHT)
+	var x := clamp(player.global_position.x + offset, ROOM_LEFT, room_right_limit)
 	var ground := _ground_at(x)
 	var pos := Vector2(ground.x, ground.y - 20.0)
 	var tmpl := {}
@@ -1398,16 +1540,46 @@ func _physics_process(delta: float) -> void:
 		if pp.distance_to(c.global_position) < 26.0:
 			c.queue_free(); coins.remove_at(i); score += 1
 
+	# --- ability pickups: missile launcher + energy tanks ---
+	for i in range(missile_pickups.size() - 1, -1, -1):
+		var mp := missile_pickups[i]
+		if not is_instance_valid(mp):
+			missile_pickups.remove_at(i); continue
+		if pp.distance_to(mp.global_position) < 28.0:
+			mp.queue_free(); missile_pickups.remove_at(i)
+			has_missiles = true
+			missile_count = MISSILE_MAX
+			if banner:
+				banner.text = "Missile Launcher acquired! Hold Shift to fire - it can blast the sealed door."
+	for i in range(energy_tanks.size() - 1, -1, -1):
+		var et := energy_tanks[i]
+		if not is_instance_valid(et):
+			energy_tanks.remove_at(i); continue
+		if pp.distance_to(et.global_position) < 28.0:
+			et.queue_free(); energy_tanks.remove_at(i)
+			player_max_hp += ENERGY_TANK_BONUS
+			player_hp = player_max_hp
+			if banner:
+				banner.text = "Energy Tank collected! Max energy increased."
+
 	# --- combat input (melee stays independent of the beam FSM state) ---
 	attack_cd = max(0.0, attack_cd - delta)
 	attack_fx_timer = max(0.0, attack_fx_timer - delta)
 	invuln_timer = max(0.0, invuln_timer - delta)
 	beam_cd = max(0.0, beam_cd - delta)
+	missile_cd = max(0.0, missile_cd - delta)
 	if not move_locked:
 		var attack_pressed := Input.is_key_pressed(KEY_X) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 		if attack_pressed and not attack_pressed_prev and attack_cd <= 0.0:
 			_try_attack()
 		attack_pressed_prev = attack_pressed
+		# --- missile input: independent of the beam FSM state, same as melee;
+		# limited ammo, the ability that unlocks the sealed door (see _fire_missile)
+		var missile_held := Input.is_key_pressed(KEY_SHIFT)
+		var missile_pressed := missile_held and not missile_pressed_prev
+		missile_pressed_prev = missile_held
+		if missile_pressed and has_missiles and missile_count > 0 and missile_cd <= 0.0:
+			_fire_missile()
 		# --- beam aim direction (hold C to aim up / diagonal, like Samus); actual
 		# firing + cooldown is owned by the hero FSM's 'shoot' state now. ---
 		var aim_up := Input.is_key_pressed(KEY_C)
@@ -1418,6 +1590,7 @@ func _physics_process(delta: float) -> void:
 			aim_dir = Vector2(facing_x, 0.0)
 	else:
 		attack_pressed_prev = false
+		missile_pressed_prev = false
 	var facing := Vector2(facing_x, 0.0)
 	if is_instance_valid(slash_node):
 		slash_node.visible = attack_fx_timer > 0.0
@@ -1430,6 +1603,7 @@ func _physics_process(delta: float) -> void:
 		# tweens never double-flip or double-scale the slash effect.
 		player.add_child(slash_node)
 	_update_beams(delta)
+	_update_missiles(delta)
 
 	# --- enemy AI + dynamic spawning ---
 	_update_enemies(delta)
@@ -1438,4 +1612,6 @@ func _physics_process(delta: float) -> void:
 		spawn_timer = SPAWN_INTERVAL
 		_spawn_wild_enemy()
 
-	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold=higher) - X/Click melee - Z/RightClick beam - hold C to aim up\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(PLAYER_MAX_HP), kills, enemies.size()]
+	var missile_hud := ("%d/%d" % [missile_count, MISSILE_MAX]) if has_missiles else "LOCKED"
+	var door_hud := "OPEN" if door_open else "SEALED"
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, door_hud, kills, enemies.size()]
