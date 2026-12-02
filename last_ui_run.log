@@ -1,0 +1,9 @@
+== sync main ==
+== already shipped: theme-toggle char-search  ==
+== building feature: lightbox ==
+Only `site/index.html` was touched (no media/ or *.json files), and `#grid`, `#moves`, and the index.json/chars.json fetch script remain intact.
+
+Shipped: an accessible fullscreen lightbox — clicking (or Enter/Space on) any character GIF opens a native `<dialog>` modal with the enlarged GIF, character name, and current move, supporting Esc-to-close, ◀/▶ buttons, and ArrowLeft/ArrowRight keyboard navigation through the currently filtered roster.
+== pushed to main: lightbox ==
+coolify deploy HTTP 200
+== done (live): lightbox ==

@@ -1,0 +1,8 @@
+== sync main ==
+== ask pi to grow the game ==
+Only `site/game.html` was modified (the untracked log files are pre-existing and unrelated). Syntax validated successfully.
+
+Shipped feature: a persistent wave/boss progression system — every 5th foe is a glowing, roaring BOSS with scaled HP/damage/crit chance, bonus rewards (double score, HP heal, special refill) on defeat, plus a localStorage-backed best-streak leaderboard and live wave/boss HUD banners.
+== pushed to main ==
+coolify deploy HTTP 200
+== done (live) ==
