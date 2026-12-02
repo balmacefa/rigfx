@@ -90,6 +90,17 @@ var player_shape: RectangleShape2D
 var ball_visual: Polygon2D
 var morph_pickups: Array[Node2D] = []
 
+# --- wall jump: Samus-style wall kick, gated behind its own pickup. Lets the
+# hero chain jumps up a narrow two-wall shaft a normal jump can't clear -
+# routed through the FSM as its own 'wallslide' state. ----------------------
+const WALL_SLIDE_MAX_FALL := 90.0
+const WALL_JUMP_VX := 260.0
+const WALL_JUMP_VY := -480.0
+var has_wall_jump := false
+var touching_wall_dir := 0.0   # -1 wall to the left, 1 wall to the right, 0 none
+var did_wall_kick_this_frame := false
+var wall_jump_pickups: Array[Node2D] = []
+
 # --- combat / AI system -----------------------------------------------------
 const ATTACK_COOLDOWN := 0.4
 const ATTACK_RANGE := 54.0
@@ -178,6 +189,8 @@ Guide: Anything else you want to know?
     <<jump DoorTip>>
 -> What's with that low crawl gap?
     <<jump MorphTip>>
+-> What's that narrow shaft with two walls?
+    <<jump WallJumpTip>>
 -> That's all, thanks!
     <<jump Bye>>
 ===
@@ -196,6 +209,15 @@ Guide: See that glowing blue orb? That's a Morph Ball.
 Guide: Grab it, then press S or Down to curl up and roll.
 Guide: Balled up you can squeeze through gaps no biped could fit through.
 Guide: There's a cramped tunnel further down the room hiding an energy tank.
+<<jump Bye>>
+===
+
+title: WallJumpTip
+---
+Guide: That's a wall-kick shaft - too tall to clear with a single jump.
+Guide: Grab the glowing diamond floating near the pit first; it teaches the kick.
+Guide: Jump at a wall, and while you're sliding down it, jump again to launch off.
+Guide: Chain kicks wall to wall and you'll ride it all the way to the top.
 <<jump Bye>>
 ===
 
@@ -241,6 +263,14 @@ class HeroState:
 	func _maybe_enter_jump() -> bool:
 		if game.did_jump_this_frame:
 			machine.transition_to(&"jump", {})
+			return true
+		return false
+	# airborne + touching a wall while has_wall_jump is owned -> grab the wall
+	# and start sliding down it instead of free-falling; any airborne state can
+	# check this the same way they check _maybe_enter_jump().
+	func _maybe_enter_wallslide() -> bool:
+		if game.has_wall_jump and not game.on_floor and game.touching_wall_dir != 0.0 and game.player.velocity.y >= 0.0:
+			machine.transition_to(&"wallslide", {})
 			return true
 		return false
 	# shared grounded-landing juice: squash + dust + optional camera shake.
@@ -294,7 +324,8 @@ class JumpState extends HeroState:
 		if game.on_floor:
 			_land(_grounded_target())
 		elif game.player.velocity.y >= 0.0:
-			machine.transition_to(&"fall", {})
+			if not _maybe_enter_wallslide():
+				machine.transition_to(&"fall", {})
 
 class FallState extends HeroState:
 	func enter(_msg: Dictionary) -> void:
@@ -303,11 +334,34 @@ class FallState extends HeroState:
 		_face_and_flip()
 		if _maybe_enter_jump():
 			return
+		if _maybe_enter_wallslide():
+			return
 		if game.fire_pressed_edge and game.beam_cd <= 0.0:
 			machine.transition_to(&"shoot", {"return_state": &"fall"})
 			return
 		if game.on_floor:
 			_land(_grounded_target())
+
+class WallSlideState extends HeroState:
+	# Samus-style wall kick: sliding down a wall slows the fall, and pressing
+	# jump launches the hero away from the wall and upward - chain kicks
+	# wall-to-wall to climb a shaft too tall for a single jump.
+	func enter(_msg: Dictionary) -> void:
+		game.hero.play(&"fall")
+		game.facing_x = -game.touching_wall_dir
+		game.hero_facing_scale = game.facing_x
+	func physics_update(_delta: float) -> void:
+		if game.did_wall_kick_this_frame:
+			machine.transition_to(&"jump", {})
+			return
+		if game.on_floor:
+			_land(_grounded_target())
+			return
+		if game.touching_wall_dir == 0.0:
+			machine.transition_to(&"fall", {})
+			return
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			machine.transition_to(&"shoot", {"return_state": &"wallslide"})
 
 class ShootState extends HeroState:
 	var timer := 0.0
@@ -734,6 +788,16 @@ func _spawn_morph_pickup(pos: Vector2) -> void:
 	_wlabel(pos + Vector2(0.0, -28.0), "MORPH BALL", Color(0.55, 0.95, 1.0))
 	morph_pickups.append(node)
 
+func _spawn_walljump_pickup(pos: Vector2) -> void:
+	var glow := _circle(20.0, Color(1.0, 0.85, 0.3, 0.25), 14)
+	glow.position = pos
+	world_layer.add_child(glow)
+	var node := _diamond(13.0, Color(1.0, 0.8, 0.25))
+	node.position = pos
+	world_layer.add_child(node)
+	_wlabel(pos + Vector2(0.0, -28.0), "WALL JUMP", Color(1.0, 0.85, 0.4))
+	wall_jump_pickups.append(node)
+
 func _spawn_energy_tank(pos: Vector2) -> void:
 	var node := _box(20.0, 26.0, Color(0.3, 1.0, 0.4))
 	node.position = pos
@@ -780,6 +844,7 @@ func _build_room(biome: Color) -> void:
 	missile_pickups.clear()
 	energy_tanks.clear()
 	morph_pickups.clear()
+	wall_jump_pickups.clear()
 	current_biome = biome
 	room_right_limit = ROOM_RIGHT
 	var floor_col := biome.darkened(0.15)
@@ -807,6 +872,17 @@ func _build_room(biome: Color) -> void:
 	_add_static_rect(Rect2(Vector2(1950.0, FLOOR_Y - 340.0), Vector2(150.0, 340.0 - (NORMAL_HEIGHT - MORPH_HEIGHT) - 6.0)), ledge_col.darkened(0.1), false)
 	_wlabel(Vector2(2025.0, FLOOR_Y - 360.0), "CRAWL GAP", Color(0.6, 0.95, 1.0))
 	_spawn_energy_tank(Vector2(2025.0, FLOOR_Y - 32.0))
+	# wall-jump shaft: two facing walls close enough to kick between; the
+	# ability pickup floats over the floating island below, and the only way
+	# up this narrow shaft is chaining wall kicks (ability-gated vertical
+	# reward, same progression idea as the missile door / morph crawl gap).
+	var shaft_x := 1400.0
+	_spawn_walljump_pickup(Vector2(1260.0, 310.0))
+	_add_static_rect(Rect2(Vector2(shaft_x, FLOOR_Y - 420.0), Vector2(20.0, 420.0)), ledge_col.darkened(0.15), false)
+	_add_static_rect(Rect2(Vector2(shaft_x + 84.0, FLOOR_Y - 420.0), Vector2(20.0, 420.0)), ledge_col.darkened(0.15), false)
+	_add_static_rect(Rect2(Vector2(shaft_x - 30.0, FLOOR_Y - 440.0), Vector2(164.0, 20.0)), ledge_col, true)
+	_wlabel(Vector2(shaft_x + 52.0, FLOOR_Y - 468.0), "WALL-KICK SHAFT", Color(1.0, 0.85, 0.4))
+	_spawn_energy_tank(Vector2(shaft_x + 52.0, FLOOR_Y - 455.0))
 	# left containment wall; the right wall doubles as a MISSILE-GATED DOOR,
 	# shot open with the missile ability to reveal room 2 (see _open_room2)
 	_add_static_rect(Rect2(Vector2(ROOM_LEFT - 140.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
@@ -1348,6 +1424,7 @@ func _setup_player() -> void:
 	fsm.add_state(&"run", RunState.new(self, fsm))
 	fsm.add_state(&"jump", JumpState.new(self, fsm))
 	fsm.add_state(&"fall", FallState.new(self, fsm))
+	fsm.add_state(&"wallslide", WallSlideState.new(self, fsm))
 	fsm.add_state(&"shoot", ShootState.new(self, fsm))
 	fsm.add_state(&"hurt", HurtState.new(self, fsm))
 	fsm.add_state(&"morph", MorphState.new(self, fsm))
@@ -1570,6 +1647,8 @@ func _physics_process(delta: float) -> void:
 	talk_pressed_edge = talk_pressed
 
 	did_jump_this_frame = false
+	did_wall_kick_this_frame = false
+	touching_wall_dir = 0.0
 	if talk_active:
 		player.velocity = Vector2.ZERO
 		on_floor = player.is_on_floor()
@@ -1585,15 +1664,32 @@ func _physics_process(delta: float) -> void:
 		else:
 			jump_buffer_timer = max(0.0, jump_buffer_timer - delta)
 
+		var is_morphed := fsm.current_name == &"morph"
+		# wall-jump: only owned-and-airborne checks the last move_and_slide's wall
+		# contact, same 1-frame-lagged pattern on_floor already uses above.
+		if has_wall_jump and not on_floor and not is_morphed and player.is_on_wall():
+			var wn: Vector2 = player.get_wall_normal()
+			if absf(wn.x) > 0.5:
+				touching_wall_dir = signf(-wn.x)
+
 		var vel := player.velocity
 		vel.y += GRAVITY * delta
 		if vel.y > MAX_FALL_SPEED:
 			vel.y = MAX_FALL_SPEED
+		if fsm.current_name == &"wallslide" and touching_wall_dir != 0.0 and vel.y > WALL_SLIDE_MAX_FALL:
+			vel.y = WALL_SLIDE_MAX_FALL
 		# coyote-time + jump-buffer resolve into one authoritative jump trigger
 		# here; every grounded/airborne hero state reacts to did_jump_this_frame
-		# instead of re-deriving its own (laggier) jump condition.
-		var is_morphed := fsm.current_name == &"morph"
-		if jump_buffer_timer > 0.0 and coyote_timer > 0.0 and not is_morphed:
+		# instead of re-deriving its own (laggier) jump condition. A wall kick
+		# takes priority over a normal jump while wall-sliding against a wall.
+		if fsm.current_name == &"wallslide" and touching_wall_dir != 0.0 and jump_buffer_timer > 0.0:
+			vel.x = -touching_wall_dir * WALL_JUMP_VX
+			vel.y = WALL_JUMP_VY
+			jump_buffer_timer = 0.0
+			coyote_timer = 0.0
+			did_wall_kick_this_frame = true
+			facing_x = -touching_wall_dir
+		elif jump_buffer_timer > 0.0 and coyote_timer > 0.0 and not is_morphed:
 			vel.y = JUMP_VELOCITY
 			jump_buffer_timer = 0.0
 			coyote_timer = 0.0
@@ -1601,7 +1697,7 @@ func _physics_process(delta: float) -> void:
 		if jump_released and vel.y < 0.0:
 			vel.y *= JUMP_CUT_MULT
 
-		if not move_locked:
+		if not move_locked and not did_wall_kick_this_frame:
 			var target_speed := input_x * (MORPH_SPEED if is_morphed else MOVE_SPEED)
 			if on_floor:
 				vel.x = target_speed
@@ -1667,6 +1763,15 @@ func _physics_process(delta: float) -> void:
 			missile_count = MISSILE_MAX
 			if banner:
 				banner.text = "Missile Launcher acquired! Hold Shift to fire - it can blast the sealed door."
+	for i in range(wall_jump_pickups.size() - 1, -1, -1):
+		var wp := wall_jump_pickups[i]
+		if not is_instance_valid(wp):
+			wall_jump_pickups.remove_at(i); continue
+		if pp.distance_to(wp.global_position) < 28.0:
+			wp.queue_free(); wall_jump_pickups.remove_at(i)
+			has_wall_jump = true
+			if banner:
+				banner.text = "Wall Jump acquired! Hold toward a wall while falling, then jump again to kick off it."
 	for i in range(energy_tanks.size() - 1, -1, -1):
 		var et := energy_tanks[i]
 		if not is_instance_valid(et):
@@ -1736,4 +1841,5 @@ func _physics_process(delta: float) -> void:
 	var missile_hud := ("%d/%d" % [missile_count, MISSILE_MAX]) if has_missiles else "LOCKED"
 	var door_hud := "OPEN" if door_open else "SEALED"
 	var morph_hud := ("BALL" if fsm.current_name == &"morph" else "ready") if has_morph_ball else "LOCKED"
-	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile - S/Down morph ball\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   morph %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, morph_hud, door_hud, kills, enemies.size()]
+	var wall_hud := ("SLIDE" if fsm.current_name == &"wallslide" else "ready") if has_wall_jump else "LOCKED"
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile - S/Down morph ball\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   morph %s   wall-jump %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, morph_hud, wall_hud, door_hud, kills, enemies.size()]
