@@ -1,54 +1,77 @@
 extends Node2D
-# rigfx world — 100% 2D top-down. Data-driven from the n8n webhook (world.json),
-# rigfx pixel-art characters as the hero / NPCs / enemies, collectible coins + score.
+# rigfx world — GBA-era METROID-style side-scrolling metroidvania foundation.
+# Data-driven from the n8n webhook (world.json): entities/env/hero now seed the
+# starting room's biome palette, enemy roster and prop placement along solid ground.
+# rigfx pixel-art characters remain the hero / NPCs / enemies.
 
 const WORLD_URL := "https://n8n-public.balmacefa.com/webhook/rigfx-world"
-const SPEED := 230.0
-const SPRINT := 420.0
-const PX := 16.0  # pixels per world unit
+const PX := 16.0  # pixels per world unit (used to spread webhook entity coords)
+
+# --- side-scroller physics ---------------------------------------------------
+const GRAVITY := 1500.0
+const MAX_FALL_SPEED := 900.0
+const MOVE_SPEED := 190.0
+const AIR_CONTROL := 0.8
+const JUMP_VELOCITY := -520.0
+const COYOTE_TIME := 0.12
+const JUMP_BUFFER_TIME := 0.12
+const JUMP_CUT_MULT := 0.45
+
+# --- room layout (pixels) ---------------------------------------------------
+const FLOOR_Y := 400.0
+const ROOM_LEFT := -300.0
+const ROOM_RIGHT := 2200.0
 
 var player: CharacterBody2D
 var hero: AnimatedSprite2D
 var cam: Camera2D
 var content: Node2D
+var world_layer: Node2D
 var coins: Array = []
 var score := 0
-var stamina := 1.0
 var hud: Label
 var banner: Label
 var http: HTTPRequest
 var rng := RandomNumberGenerator.new()
 var frame_cache := {}
-var ground_rect: ColorRect
+
+var ground_rects: Array[Rect2] = []   # standable platforms (floor + ledges), used for grounding logic
+var solid_rects: Array[Rect2] = []    # every collider including side walls
+
+var coyote_timer := 0.0
+var jump_buffer_timer := 0.0
+var jump_held_prev := false
 
 # --- combat / AI system -----------------------------------------------------
-const ATTACK_COOLDOWN := 0.45
-const ATTACK_RANGE := 58.0
-const ATTACK_ARC_DOT := 0.15
+const ATTACK_COOLDOWN := 0.4
+const ATTACK_RANGE := 54.0
 const ATTACK_DAMAGE := 32.0
 const PLAYER_MAX_HP := 100.0
 const PLAYER_INVULN_TIME := 0.7
-const SPAWN_INTERVAL := 13.0
-const MAX_ENEMIES := 22
+const SPAWN_INTERVAL := 14.0
+const MAX_ENEMIES := 10
 
 var player_hp := PLAYER_MAX_HP
 var invuln_timer := 0.0
 var attack_cd := 0.0
 var attack_fx_timer := 0.0
 var attack_pressed_prev := false
-var facing := Vector2.DOWN
+var facing_x := 1.0
 var kills := 0
 var enemies: Array[Dictionary] = []
 var enemy_templates: Array[Dictionary] = []
 var spawn_timer := SPAWN_INTERVAL
-var world_size := 240.0
 var slash_node: Polygon2D
+var spawn_point := Vector2(-120.0, FLOOR_Y - 80.0)
 
 func _ready() -> void:
 	print("W2D_READY_START")
-	RenderingServer.set_default_clear_color(Color(0.33, 0.52, 0.28))
+	RenderingServer.set_default_clear_color(Color(0.06, 0.07, 0.12))
 	content = Node2D.new()
 	add_child(content)
+	world_layer = Node2D.new()
+	content.add_child(world_layer)
+	_build_room(Color(0.33, 0.3, 0.42))
 	_setup_player()
 	_setup_hud()
 	http = HTTPRequest.new()
@@ -125,11 +148,83 @@ func _wlabel(pos: Vector2, text: String, color: Color) -> void:
 	l.add_theme_color_override("font_outline_color", Color(0, 0, 0))
 	l.add_theme_constant_override("outline_size", 6)
 	l.add_theme_font_size_override("font_size", 16)
-	content.add_child(l)
+	world_layer.add_child(l)
+
+# --- room / platform construction -------------------------------------------
+
+func _add_static_rect(rect: Rect2, color: Color, is_ground: bool) -> void:
+	var body := StaticBody2D.new()
+	body.position = rect.position + rect.size * 0.5
+	var col := CollisionShape2D.new()
+	var shape := RectangleShape2D.new()
+	shape.size = rect.size
+	col.shape = shape
+	body.add_child(col)
+	var vis := _box(rect.size.x, rect.size.y, color)
+	body.add_child(vis)
+	world_layer.add_child(body)
+	solid_rects.append(rect)
+	if is_ground:
+		ground_rects.append(rect)
+
+func _build_room(biome: Color) -> void:
+	for c in world_layer.get_children():
+		c.queue_free()
+	ground_rects.clear()
+	solid_rects.clear()
+	var floor_col := biome.darkened(0.15)
+	var ledge_col := biome.lightened(0.1)
+	# floor split by one pit gap, to force a real jump over a hazard
+	_add_static_rect(Rect2(Vector2(ROOM_LEFT - 100.0, FLOOR_Y), Vector2(1000.0, 60.0)), floor_col, true)
+	_add_static_rect(Rect2(Vector2(1120.0, FLOOR_Y), Vector2(ROOM_RIGHT - 1120.0 + 100.0, 60.0)), floor_col, true)
+	# ascending stair platforms teaching the jump arc
+	_add_static_rect(Rect2(Vector2(260.0, 330.0), Vector2(140.0, 20.0)), ledge_col, true)
+	_add_static_rect(Rect2(Vector2(470.0, 270.0), Vector2(140.0, 20.0)), ledge_col, true)
+	_add_static_rect(Rect2(Vector2(690.0, 210.0), Vector2(140.0, 20.0)), ledge_col, true)
+	_add_static_rect(Rect2(Vector2(900.0, 300.0), Vector2(160.0, 20.0)), ledge_col, true)
+	# floating island over the pit, requires a running jump
+	_add_static_rect(Rect2(Vector2(1150.0, 340.0), Vector2(220.0, 20.0)), ledge_col, true)
+	# elevated ledge toward the far wall, hinting at a sealed door ahead
+	_add_static_rect(Rect2(Vector2(1550.0, 260.0), Vector2(260.0, 20.0)), ledge_col, true)
+	# containment walls (no door system yet — next step of the metroidvania)
+	_add_static_rect(Rect2(Vector2(ROOM_LEFT - 140.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
+	_add_static_rect(Rect2(Vector2(ROOM_RIGHT + 100.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col.darkened(0.2), false)
+	var door := _box(18.0, 70.0, Color(0.2, 0.9, 0.9, 0.85))
+	door.position = Vector2(ROOM_RIGHT + 80.0, FLOOR_Y - 35.0)
+	world_layer.add_child(door)
+	_wlabel(Vector2(ROOM_RIGHT + 80.0, FLOOR_Y - 90.0), "SEALED DOOR", Color(0.4, 1.0, 1.0))
+	if cam:
+		_apply_cam_limits()
+
+func _apply_cam_limits() -> void:
+	cam.limit_left = int(ROOM_LEFT - 140.0)
+	cam.limit_right = int(ROOM_RIGHT + 140.0)
+	cam.limit_top = -2000
+	cam.limit_bottom = int(FLOOR_Y + 80.0)
+
+# returns a standable point {x, y} snapped onto the nearest ground platform
+func _ground_at(x: float) -> Vector2:
+	if ground_rects.is_empty():
+		return Vector2(x, FLOOR_Y)
+	var best := ground_rects[0]
+	var best_contains := false
+	var best_dist := INF
+	for r in ground_rects:
+		if x >= r.position.x and x <= r.position.x + r.size.x:
+			if not best_contains or r.position.y < best.position.y:
+				best = r
+				best_contains = true
+		elif not best_contains:
+			var d: float = min(absf(x - r.position.x), absf(x - (r.position.x + r.size.x)))
+			if d < best_dist:
+				best_dist = d
+				best = r
+	var cx := clamp(x, best.position.x + 6.0, best.position.x + best.size.x - 6.0)
+	return Vector2(cx, best.position.y)
 
 func _defaults() -> Dictionary:
-	return {"hero": "mantis", "trees": 160, "rocks": 60, "size": 240,
-		"env": {"ground": [0.33, 0.52, 0.28]}, "entities": [], "signs": [], "message": "rigfx world"}
+	return {"hero": "mantis", "size": 240,
+		"env": {"ground": [0.33, 0.3, 0.42]}, "entities": [], "signs": [], "message": "rigfx world"}
 
 func _on_world(_r: int, code: int, _h: PackedStringArray, body: PackedByteArray) -> void:
 	print("W2D_WORLD code=", code, " bytes=", body.size())
@@ -140,45 +235,42 @@ func _on_world(_r: int, code: int, _h: PackedStringArray, body: PackedByteArray)
 			data = j
 	_build(data)
 
-func _wp(p) -> Vector2:
-	return Vector2(float(p[0]), float(p[1])) * PX
-
-func _tree(pos: Vector2) -> void:
-	var trunk := _box(8, 20, Color(0.35, 0.24, 0.14))
-	trunk.position = pos + Vector2(0, 10)
-	content.add_child(trunk)
-	var leaves := _circle(rng.randf_range(16, 28), Color(0.18, 0.42 + rng.randf() * 0.18, 0.2))
-	leaves.position = pos - Vector2(0, 6)
-	content.add_child(leaves)
-
 func _entity(e: Dictionary, size: float) -> void:
-	var px := clamp(float(e.get("pos", [0, 0])[0]), -size, size)
-	var pz := clamp(float(e.get("pos", [0, 0])[1]), -size, size)
-	var pos := Vector2(px, pz) * PX
+	var raw_x := clamp(float(e.get("pos", [0, 0])[0]), -size, size)
+	var t: float = (raw_x + size) / max(1.0, size * 2.0)
+	var room_x: float = lerp(ROOM_LEFT + 60.0, ROOM_RIGHT - 60.0, t)
+	var ground := _ground_at(room_x)
 	var kind := String(e.get("kind", "pillar"))
 	var color := _col(e.get("color", [0.8, 0.7, 0.3]))
+	var pos := ground
 	if kind == "campfire":
+		pos.y -= 10.0
 		var glow := _circle(40, Color(1.0, 0.6, 0.1, 0.25), 20)
-		glow.position = pos; content.add_child(glow)
+		glow.position = pos; world_layer.add_child(glow)
 		var fire := _circle(12, Color(1.0, 0.55, 0.1), 14)
-		fire.position = pos; content.add_child(fire)
+		fire.position = pos; world_layer.add_child(fire)
 	elif kind == "crystal":
-		var d := _diamond(22, color); d.position = pos; content.add_child(d)
+		pos.y -= 16.0
+		var d := _diamond(22, color); d.position = pos; world_layer.add_child(d)
 	elif kind == "coin":
+		pos.y -= 10.0
 		var c := _circle(10, Color(1.0, 0.84, 0.2), 16)
-		c.position = pos; content.add_child(c)
+		c.position = pos; world_layer.add_child(c)
 		coins.append(c)
 	elif kind == "npc":
+		pos.y -= 20.0
 		var cname := String(e.get("char", "knight"))
 		var spr := _rigfx(cname, 0.5)
 		spr.position = pos
-		content.add_child(spr)
+		world_layer.add_child(spr)
 	elif kind == "enemy":
+		pos.y -= 20.0
 		_spawn_enemy_node(e, pos)
 	else:
 		var hgt := clamp(float(e.get("height", 8)), 2.0, 20.0)
+		pos.y -= hgt * 2.5
 		var pil := _box(26, hgt * 5.0, color)
-		pil.position = pos; content.add_child(pil)
+		pil.position = pos; world_layer.add_child(pil)
 	if e.has("label"):
 		_wlabel(pos, String(e["label"]), Color(1, 1, 0.8))
 
@@ -186,7 +278,7 @@ func _spawn_enemy_node(e: Dictionary, pos: Vector2) -> void:
 	var cname := String(e.get("char", "demonlord"))
 	var root := Node2D.new()
 	root.position = pos
-	content.add_child(root)
+	world_layer.add_child(root)
 	var spr := _rigfx(cname, 0.5)
 	spr.modulate = Color(1.0, 0.65, 0.65)
 	root.add_child(spr)
@@ -201,12 +293,12 @@ func _spawn_enemy_node(e: Dictionary, pos: Vector2) -> void:
 		"hp": clamp(float(e.get("hp", 60.0)), 1.0, 2000.0),
 		"max_hp": clamp(float(e.get("hp", 60.0)), 1.0, 2000.0),
 		"damage": float(e.get("damage", 8.0)),
-		"speed": float(e.get("speed", 95.0)),
+		"speed": float(e.get("speed", 70.0)),
 		"aggro": float(e.get("aggro", 260.0)),
 		"attack_range": float(e.get("attack_range", 42.0)),
-		"patrol_radius": float(e.get("patrol_radius", 140.0)),
+		"patrol_radius": float(e.get("patrol_radius", 120.0)),
 		"home": pos,
-		"patrol_target": pos,
+		"patrol_dir": 1.0,
 		"patrol_wait": 0.0,
 		"state": "patrol",
 		"attack_cd": 0.0,
@@ -232,7 +324,7 @@ func _spawn_hit_fx(pos: Vector2, color: Color) -> void:
 	p.scale_amount_max = 2.4
 	p.color = color
 	p.gravity = Vector2(0, 260)
-	content.add_child(p)
+	world_layer.add_child(p)
 	var t := Timer.new()
 	t.wait_time = p.lifetime + 0.25
 	t.one_shot = true
@@ -266,7 +358,7 @@ func _kill_enemy(stat: Dictionary) -> void:
 	score += 3
 	var c := _circle(10, Color(1.0, 0.84, 0.2), 16)
 	c.position = pos
-	content.add_child(c)
+	world_layer.add_child(c)
 	coins.append(c)
 
 func _damage_player(amount: float) -> void:
@@ -281,7 +373,8 @@ func _damage_player(amount: float) -> void:
 		_respawn_player()
 
 func _respawn_player() -> void:
-	player.global_position = Vector2.ZERO
+	player.global_position = spawn_point
+	player.velocity = Vector2.ZERO
 	player_hp = PLAYER_MAX_HP
 	invuln_timer = PLAYER_INVULN_TIME * 2.0
 
@@ -294,7 +387,7 @@ func _try_attack() -> void:
 			continue
 		var to_enemy: Vector2 = stat["root"].global_position - pp
 		var dist := to_enemy.length()
-		if dist <= ATTACK_RANGE and (dist < 1.0 or facing.dot(to_enemy.normalized()) > ATTACK_ARC_DOT):
+		if dist <= ATTACK_RANGE and (dist < 1.0 or sign(to_enemy.x) == sign(facing_x) or dist < 20.0):
 			_damage_enemy(stat, ATTACK_DAMAGE)
 
 func _update_enemies(delta: float) -> void:
@@ -305,42 +398,41 @@ func _update_enemies(delta: float) -> void:
 			continue
 		var root: Node2D = stat["root"]
 		var to_player: Vector2 = pp - root.global_position
-		var dist := to_player.length()
+		var dist_x := absf(to_player.x)
 		var aggro := float(stat["aggro"])
 		var atk_range := float(stat["attack_range"])
 		var spd := float(stat["speed"])
 		stat["attack_cd"] = max(0.0, float(stat["attack_cd"]) - delta)
-		if dist < aggro:
+		if dist_x < aggro:
 			stat["state"] = "chase"
-		elif dist > aggro * 1.6:
+		elif dist_x > aggro * 1.6:
 			stat["state"] = "patrol"
+		var new_x := root.position.x
+		var spr2: AnimatedSprite2D = stat["spr"]
 		if stat["state"] == "chase":
-			if dist > atk_range * 0.8:
-				root.position += to_player.normalized() * spd * delta
+			if dist_x > atk_range * 0.8:
+				new_x += signf(to_player.x) * spd * delta
 			elif float(stat["attack_cd"]) <= 0.0:
 				stat["attack_cd"] = 1.1
 				_damage_player(float(stat["damage"]))
-			var spr2: AnimatedSprite2D = stat["spr"]
 			spr2.flip_h = to_player.x < 0.0
 		else:
-			stat["patrol_wait"] = float(stat["patrol_wait"]) - delta
-			if float(stat["patrol_wait"]) <= 0.0 or root.position.distance_to(stat["patrol_target"]) < 8.0:
-				var home: Vector2 = stat["home"]
-				var pr := float(stat["patrol_radius"])
-				stat["patrol_target"] = home + Vector2(rng.randf_range(-pr, pr), rng.randf_range(-pr, pr))
-				stat["patrol_wait"] = rng.randf_range(2.0, 4.5)
-			var to_target: Vector2 = stat["patrol_target"] - root.position
-			if to_target.length() > 4.0:
-				root.position += to_target.normalized() * spd * 0.4 * delta
-				var spr3: AnimatedSprite2D = stat["spr"]
-				spr3.flip_h = to_target.x < 0.0
+			var home: Vector2 = stat["home"]
+			var pr := float(stat["patrol_radius"])
+			new_x += float(stat["patrol_dir"]) * spd * 0.35 * delta
+			if absf(new_x - home.x) > pr:
+				stat["patrol_dir"] = -float(stat["patrol_dir"])
+			spr2.flip_h = float(stat["patrol_dir"]) < 0.0
+		var ground := _ground_at(new_x)
+		root.position = Vector2(ground.x, ground.y - 20.0)
 
 func _spawn_wild_enemy() -> void:
 	if enemies.size() >= MAX_ENEMIES:
 		return
-	var ang := rng.randf_range(0.0, TAU)
-	var dist := rng.randf_range(260.0, 520.0)
-	var pos := player.global_position + Vector2(cos(ang), sin(ang)) * dist
+	var offset := rng.randf_range(300.0, 700.0) * (1.0 if rng.randf() > 0.5 else -1.0)
+	var x := clamp(player.global_position.x + offset, ROOM_LEFT, ROOM_RIGHT)
+	var ground := _ground_at(x)
+	var pos := Vector2(ground.x, ground.y - 20.0)
 	var tmpl := {}
 	if enemy_templates.size() > 0:
 		tmpl = enemy_templates[rng.randi() % enemy_templates.size()]
@@ -348,58 +440,62 @@ func _spawn_wild_enemy() -> void:
 		"char": tmpl.get("char", "imp"),
 		"hp": tmpl.get("max_hp", 50.0),
 		"damage": tmpl.get("damage", 8.0),
-		"speed": tmpl.get("speed", 95.0),
+		"speed": tmpl.get("speed", 70.0),
 		"aggro": tmpl.get("aggro", 260.0),
 		"attack_range": tmpl.get("attack_range", 42.0),
-		"patrol_radius": tmpl.get("patrol_radius", 140.0),
+		"patrol_radius": tmpl.get("patrol_radius", 120.0),
 	}
 	_spawn_enemy_node(e, pos)
 
 func _build(data: Dictionary) -> void:
-	for c in content.get_children():
+	for c in world_layer.get_children():
 		c.queue_free()
 	coins.clear()
+	enemies.clear()
+	enemy_templates.clear()
 	var env_d: Dictionary = data.get("env", {})
+	var biome := Color(0.33, 0.3, 0.42)
 	if env_d.has("ground"):
-		RenderingServer.set_default_clear_color(_col(env_d["ground"]))
+		biome = _col(env_d["ground"])
+	RenderingServer.set_default_clear_color(biome.darkened(0.6))
+	_build_room(biome)
 	var size := clamp(float(data.get("size", 240)), 80.0, 400.0)
 	rng.seed = int(data.get("seed", 1337))
 	if data.has("hero"):
 		hero.sprite_frames = _frames_for(String(data["hero"]))
 		hero.play("run")
-	for i in int(min(data.get("trees", 160), 400)):
-		var p := Vector2(rng.randf_range(-size, size), rng.randf_range(-size, size)) * PX
-		if p.length() < 90: continue
-		_tree(p)
-	for i in int(min(data.get("rocks", 60), 200)):
-		var r := _box(rng.randf_range(14, 28), rng.randf_range(12, 22), Color(0.5, 0.5, 0.52))
-		r.position = Vector2(rng.randf_range(-size, size), rng.randf_range(-size, size)) * PX
-		content.add_child(r)
 	var ents = data.get("entities", [])
-	for idx in min(ents.size(), 60):
+	for idx in min(ents.size(), 40):
 		if ents[idx] is Dictionary: _entity(ents[idx], size)
 	for s in data.get("signs", []):
 		if s is Dictionary:
 			var sx := clamp(float(s.get("pos", [0, 0])[0]), -size, size)
-			var sz := clamp(float(s.get("pos", [0, 0])[1]), -size, size)
-			_wlabel(Vector2(sx, sz) * PX, String(s.get("text", "?")), Color(1, 0.9, 0.5))
+			var t: float = (sx + size) / max(1.0, size * 2.0)
+			var room_x: float = lerp(ROOM_LEFT + 60.0, ROOM_RIGHT - 60.0, t)
+			var ground := _ground_at(room_x)
+			_wlabel(Vector2(ground.x, ground.y - 40.0), String(s.get("text", "?")), Color(1, 0.9, 0.5))
 	if banner:
 		banner.text = String(data.get("message", "rigfx world"))
+	player.global_position = spawn_point
+	player.velocity = Vector2.ZERO
 
 func _setup_player() -> void:
 	player = CharacterBody2D.new()
 	var col := CollisionShape2D.new()
-	var cs := CircleShape2D.new(); cs.radius = 14.0
+	var cs := RectangleShape2D.new()
+	cs.size = Vector2(18.0, 34.0)
 	col.shape = cs
 	player.add_child(col)
 	hero = _rigfx("mantis", 0.6)
 	player.add_child(hero)
+	player.global_position = spawn_point
 	add_child(player)
 	cam = Camera2D.new()
-	cam.zoom = Vector2(1.1, 1.1)
+	cam.zoom = Vector2(1.3, 1.3)
 	cam.position_smoothing_enabled = true
 	cam.position_smoothing_speed = 8.0
 	player.add_child(cam)
+	_apply_cam_limits()
 
 func _setup_hud() -> void:
 	var cl := CanvasLayer.new()
@@ -417,22 +513,53 @@ func _setup_hud() -> void:
 	cl.add_child(hud)
 
 func _physics_process(delta: float) -> void:
-	var input := Vector2.ZERO
-	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP): input.y -= 1.0
-	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN): input.y += 1.0
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): input.x -= 1.0
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): input.x += 1.0
-	var moving := input.length() > 0.0
-	var sprinting := Input.is_key_pressed(KEY_SHIFT) and stamina > 0.0 and moving
-	var spd := SPRINT if sprinting else SPEED
-	stamina = max(0.0, stamina - delta * 0.35) if sprinting else min(1.0, stamina + delta * 0.25)
-	player.velocity = input.normalized() * spd
+	var input_x := 0.0
+	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): input_x -= 1.0
+	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): input_x += 1.0
+	var jump_held := Input.is_key_pressed(KEY_SPACE) or Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W)
+	var jump_pressed := jump_held and not jump_held_prev
+	var jump_released := (not jump_held) and jump_held_prev
+	jump_held_prev = jump_held
+
+	var on_floor := player.is_on_floor()
+	if on_floor:
+		coyote_timer = COYOTE_TIME
+	else:
+		coyote_timer = max(0.0, coyote_timer - delta)
+	if jump_pressed:
+		jump_buffer_timer = JUMP_BUFFER_TIME
+	else:
+		jump_buffer_timer = max(0.0, jump_buffer_timer - delta)
+
+	var vel := player.velocity
+	vel.y += GRAVITY * delta
+	if vel.y > MAX_FALL_SPEED:
+		vel.y = MAX_FALL_SPEED
+	if jump_buffer_timer > 0.0 and coyote_timer > 0.0:
+		vel.y = JUMP_VELOCITY
+		jump_buffer_timer = 0.0
+		coyote_timer = 0.0
+	if jump_released and vel.y < 0.0:
+		vel.y *= JUMP_CUT_MULT
+
+	var target_speed := input_x * MOVE_SPEED
+	if on_floor:
+		vel.x = target_speed
+	else:
+		vel.x = lerp(vel.x, target_speed, AIR_CONTROL)
+	player.velocity = vel
 	player.move_and_slide()
+
+	# fell into the void beneath the room -> respawn
+	if player.global_position.y > FLOOR_Y + 1200.0:
+		_respawn_player()
+
+	var moving := absf(input_x) > 0.01
 	if moving:
-		facing = input.normalized()
-	if absf(input.x) > 0.01:
-		hero.flip_h = input.x < 0.0
-	hero.speed_scale = 1.6 if sprinting else (1.0 if moving else 0.4)
+		facing_x = signf(input_x)
+		hero.flip_h = facing_x < 0.0
+	hero.speed_scale = 1.4 if (moving and on_floor) else (1.0 if not on_floor else 0.4)
+
 	var pp := player.global_position
 	for i in range(coins.size() - 1, -1, -1):
 		var c = coins[i]
@@ -446,10 +573,11 @@ func _physics_process(delta: float) -> void:
 	attack_cd = max(0.0, attack_cd - delta)
 	attack_fx_timer = max(0.0, attack_fx_timer - delta)
 	invuln_timer = max(0.0, invuln_timer - delta)
-	var attack_pressed := Input.is_key_pressed(KEY_SPACE) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	var attack_pressed := Input.is_key_pressed(KEY_X) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	if attack_pressed and not attack_pressed_prev and attack_cd <= 0.0:
 		_try_attack()
 	attack_pressed_prev = attack_pressed
+	var facing := Vector2(facing_x, 0.0)
 	if is_instance_valid(slash_node):
 		slash_node.visible = attack_fx_timer > 0.0
 		if slash_node.visible:
@@ -466,4 +594,4 @@ func _physics_process(delta: float) -> void:
 		spawn_timer = SPAWN_INTERVAL
 		_spawn_wild_enemy()
 
-	hud.text = "100%% 2D - WASD move - Shift sprint - Space/Click attack\npos %d, %d   stamina %d%%   coins %d\nHP %d/%d   kills %d   enemies %d" % [int(pp.x / PX), int(pp.y / PX), int(stamina * 100), score, int(player_hp), int(PLAYER_MAX_HP), kills, enemies.size()]
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold=higher) - X/Click attack\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(PLAYER_MAX_HP), kills, enemies.size()]
