@@ -70,6 +70,28 @@ footer{color:var(--mut);font-size:.9rem}
 .empty-state button{margin-top:10px}
 @media(max-width:680px){.char-search{margin:4px 0 16px}.char-search .count{flex-basis:100%}}
 .card.is-hidden{display:none}
+.card img{cursor:zoom-in}
+/* rigfx-feature:lightbox shipped */
+.lightbox{border:0;padding:0;margin:auto;max-width:min(94vw,900px);max-height:92vh;width:min(94vw,900px);background:var(--card);color:var(--ink);border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.5);overflow:hidden}
+.lightbox::backdrop{background:rgba(5,4,10,.78);backdrop-filter:blur(2px)}
+.lightbox[open]{animation:lbIn .18s ease-out}
+@keyframes lbIn{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+.lb-body{display:flex;flex-direction:column;max-height:92vh}
+.lb-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border)}
+.lb-title{min-width:0}
+.lb-title h3{margin:0;font-size:1.15rem;text-transform:capitalize}
+.lb-title p{margin:.2em 0 0;color:var(--mut);font-size:.88rem;text-transform:capitalize}
+.lb-close{flex:0 0 auto;background:transparent;border:1px solid var(--border);border-radius:8px;width:36px;height:36px;padding:0;font-size:1.1rem;line-height:1;display:inline-flex;align-items:center;justify-content:center}
+.lb-close:hover{border-color:var(--acc)}
+.lb-stage{position:relative;flex:1 1 auto;display:flex;align-items:center;justify-content:center;background:#0a0912;min-height:240px;overflow:auto;padding:18px}
+[data-theme=light] .lb-stage{background:#f0edf7}
+.lb-stage img{max-width:100%;max-height:min(68vh,640px);image-rendering:pixelated;display:block;margin:auto}
+.lb-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(20,18,30,.55);color:#fff;border:1px solid rgba(255,255,255,.25);border-radius:999px;width:42px;height:42px;padding:0;font-size:1.3rem;line-height:1;display:inline-flex;align-items:center;justify-content:center;transition:background .2s ease,transform .2s ease}
+.lb-nav:hover{background:rgba(255,184,74,.35);transform:translateY(-50%) scale(1.06)}
+.lb-nav:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.lb-prev{left:12px}.lb-next{right:12px}
+.lb-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 18px;border-top:1px solid var(--border);color:var(--mut);font-size:.82rem}
+@media(max-width:680px){.lightbox{width:94vw;max-width:94vw}.lb-stage{padding:12px;min-height:180px}.lb-nav{width:36px;height:36px;font-size:1.1rem}.lb-prev{left:6px}.lb-next{right:6px}.lb-top{padding:12px 14px}.lb-foot{padding:8px 14px}}
 .skip-link:focus{top:12px;box-shadow:0 4px 20px rgba(255,184,74,.5);outline:3px solid var(--ink);outline-offset:3px}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 </style></head><body>
@@ -100,6 +122,21 @@ Your browser does not support the video tag.</video><style>video:focus-visible{o
 </div>
 <div class="grid" id="grid" role="region" aria-live="polite" aria-label="Character gallery"></div>
 <div id="status" role="status" aria-live="polite" class="visually-hidden"></div>
+<!-- rigfx-feature:lightbox shipped -->
+<dialog id="lightbox" class="lightbox" aria-label="Character preview">
+  <div class="lb-body">
+    <div class="lb-top">
+      <div class="lb-title"><h3 id="lb-name"></h3><p id="lb-move"></p></div>
+      <button type="button" class="lb-close" id="lb-close" aria-label="Close preview (Esc)">✕</button>
+    </div>
+    <div class="lb-stage">
+      <button type="button" class="lb-nav lb-prev" id="lb-prev" aria-label="Previous character (Left arrow)">‹</button>
+      <img id="lb-img" alt="">
+      <button type="button" class="lb-nav lb-next" id="lb-next" aria-label="Next character (Right arrow)">›</button>
+    </div>
+    <div class="lb-foot"><span id="lb-pos"></span><span>Esc to close &middot; &larr;/&rarr; to browse</span></div>
+  </div>
+</dialog>
 <h2>Add your own character</h2>
 <pre>{ "name": "giant",
   "body": { "legS": 1.35, "torsoS": 1.3, "armS": 1.4, "headS": 0.9, "thick": 1.5, "widthS": 1.3 },
@@ -147,8 +184,9 @@ function render(){
   $('#status').textContent=QUERY.trim()
     ?`Showing ${shown.length} of ${all.length} character${all.length!==1?'s':''} matching "${QUERY.trim()}" performing ${m.replace(/-/g,' ')}`
     :`Showing ${all.length} character${all.length!==1?'s':''} performing ${m.replace(/-/g,' ')}`;
-  $('#grid').innerHTML=shown.map(c=>{const b=CH[c].body;
-    return `<div class="card"><img loading="lazy" alt="${c} doing ${m}" src="media/${c}-${m}.gif"><h3>${c}</h3><code>${b?Object.entries(b).map(([k,v])=>k+' '+v).join(' · '):'stock body'}</code></div>`}).join('')
+  $('#grid').innerHTML=shown.map((c,i)=>{const b=CH[c].body;
+    return `<div class="card"><img loading="lazy" tabindex="0" role="button" data-char="${esc(c)}" aria-label="Open fullscreen preview of ${esc(c)} doing ${esc(m.replace(/-/g,' '))}" alt="${esc(c)} doing ${esc(m)}" src="media/${c}-${m}.gif"><h3>${c}</h3><code>${b?Object.entries(b).map(([k,v])=>k+' '+v).join(' · '):'stock body'}</code></div>`}).join('')
+  LB.setRoster(shown,m);
 }
 function clearSearch(){
   QUERY='';
@@ -169,7 +207,100 @@ Promise.all([fetch('media/index.json').then(r=>r.json()),fetch('media/chars.json
   searchInput.addEventListener('keydown',e=>{if(e.key==='Escape'&&QUERY){e.stopPropagation();clearSearch()}});
   $('#char-search-clear').addEventListener('click',clearSearch);
   show(location.hash.slice(1)||'sword-combo')});
-</script><script>
+</script>
+<script>
+/* rigfx-feature:lightbox shipped */
+var LB=(function(){
+  var dlg=document.getElementById('lightbox');
+  var imgEl=document.getElementById('lb-img');
+  var nameEl=document.getElementById('lb-name');
+  var moveEl=document.getElementById('lb-move');
+  var posEl=document.getElementById('lb-pos');
+  var closeBtn=document.getElementById('lb-close');
+  var prevBtn=document.getElementById('lb-prev');
+  var nextBtn=document.getElementById('lb-next');
+  var roster=[];
+  var idx=-1;
+  var curMove='sword-combo';
+  var lastFocused=null;
+
+  function renderCurrent(){
+    if(idx<0||idx>=roster.length)return;
+    var name=roster[idx];
+    var move=curMove.replace(/-/g,' ');
+    imgEl.src='media/'+name+'-'+curMove+'.gif';
+    imgEl.alt=name+' performing '+move;
+    nameEl.textContent=name;
+    moveEl.textContent=move;
+    posEl.textContent=(idx+1)+' of '+roster.length;
+    var multi=roster.length>1;
+    prevBtn.hidden=!multi;
+    nextBtn.hidden=!multi;
+  }
+
+  function setRoster(list,move){
+    var current=idx>=0?roster[idx]:null;
+    roster=list.slice();
+    if(move)curMove=move;
+    if(dlg.open){
+      var ni=current?roster.indexOf(current):-1;
+      idx=ni>=0?ni:(roster.length?0:-1);
+      if(idx<0){close();}else{renderCurrent();}
+    }
+  }
+
+  function openAt(name){
+    var i=roster.indexOf(name);
+    if(i<0)i=0;
+    idx=i;
+    lastFocused=document.activeElement;
+    renderCurrent();
+    if(!dlg.open){
+      try{dlg.showModal();}catch(e){dlg.setAttribute('open','');}
+    }
+    closeBtn.focus();
+  }
+
+  function close(){
+    if(dlg.open)dlg.close();
+  }
+
+  function step(delta){
+    if(!roster.length)return;
+    idx=(idx+delta+roster.length)%roster.length;
+    renderCurrent();
+  }
+
+  dlg.addEventListener('close',function(){
+    if(lastFocused&&typeof lastFocused.focus==='function')lastFocused.focus();
+  });
+  dlg.addEventListener('click',function(e){
+    if(e.target===dlg)close();
+  });
+  dlg.addEventListener('keydown',function(e){
+    if(e.key==='ArrowLeft'){e.preventDefault();step(-1);}
+    else if(e.key==='ArrowRight'){e.preventDefault();step(1);}
+    else if(e.key==='Escape'){/* native dialog handles close via cancel event */}
+  });
+  closeBtn.addEventListener('click',close);
+  prevBtn.addEventListener('click',function(){step(-1);});
+  nextBtn.addEventListener('click',function(){step(1);});
+
+  document.getElementById('grid').addEventListener('click',function(e){
+    var el=e.target.closest('img[data-char]');
+    if(el)openAt(el.dataset.char);
+  });
+  document.getElementById('grid').addEventListener('keydown',function(e){
+    if((e.key==='Enter'||e.key===' ')&&e.target.matches('img[data-char]')){
+      e.preventDefault();
+      openAt(e.target.dataset.char);
+    }
+  });
+
+  return {setRoster:setRoster,open:openAt,close:close};
+})();
+</script>
+<script>
 function apParseDrafts(txt){
   var parts=(txt||'').split(/^=== .*? ===$/m).map(function(s){return s.trim()}).filter(Boolean);
   return parts.map(function(b){
