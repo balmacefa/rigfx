@@ -123,6 +123,20 @@ var spawn_timer := SPAWN_INTERVAL
 var slash_node: Polygon2D
 var spawn_point := Vector2(-120.0, FLOOR_Y - 80.0)
 
+# --- mini-boss encounter (guards room 2): unlike regular foes it also lobs
+# ranged bolts from a distance instead of only melee, gets its own HUD name +
+# health bar while the fight is live, and leaves a real reward on defeat -
+# full heal, bonus missile ammo, and the kill always counts. ---------------
+const BOSS_PROJECTILE_SPEED := 300.0
+const BOSS_PROJECTILE_COOLDOWN := 1.6
+const BOSS_PROJECTILE_DAMAGE := 14.0
+var boss_projectiles: Array[Dictionary] = []
+var active_boss: Dictionary = {}
+var boss_defeated := false
+var boss_bar_bg: Polygon2D
+var boss_bar_fg: Polygon2D
+var boss_name_label: Label
+
 # --- hero finite state machine (idle/run/jump/fall/shoot/hurt/talk) --------
 const SHOOT_STATE_TIME := 0.18
 const HURT_STATE_TIME := 0.28
@@ -191,8 +205,19 @@ Guide: Anything else you want to know?
     <<jump MorphTip>>
 -> What's that narrow shaft with two walls?
     <<jump WallJumpTip>>
+-> What guards the deeper ruins?
+    <<jump BossTip>>
 -> That's all, thanks!
     <<jump Bye>>
+===
+
+title: BossTip
+---
+Guide: A Demonlord mini-boss lairs past the missile door - big, mean, and patient.
+Guide: It won't just charge you - it backs off and lobs magenta bolts from range.
+Guide: Close the distance or dodge the bolts, then land your hits when it's forced in melee.
+Guide: Beat it and it drops everything: full energy, missiles topped right up.
+<<jump Bye>>
 ===
 
 title: DoorTip
@@ -825,9 +850,10 @@ func _open_room2(biome: Color, silent: bool = false) -> void:
 	_add_static_rect(Rect2(Vector2(ROOM2_RIGHT + 100.0, FLOOR_Y - 1400.0), Vector2(40.0, 1460.0)), floor_col2.darkened(0.25), false)
 	_spawn_energy_tank(Vector2(gap_start + 460.0, 190.0))
 	# mini-boss guarding the deeper chamber
-	_spawn_enemy_node({"char": "demonlord", "hp": 260.0, "damage": 16.0, "speed": 55.0,
-		"aggro": 340.0, "attack_range": 60.0, "patrol_radius": 160.0},
-		Vector2(gap_start + 760.0, FLOOR_Y - 20.0))
+	if not boss_defeated:
+		_spawn_enemy_node({"char": "demonlord", "hp": 260.0, "damage": 16.0, "speed": 55.0,
+			"aggro": 340.0, "attack_range": 60.0, "patrol_radius": 160.0, "is_boss": true},
+			Vector2(gap_start + 760.0, FLOOR_Y - 20.0))
 	room_right_limit = ROOM2_RIGHT
 	if cam:
 		_apply_cam_limits()
@@ -978,20 +1004,25 @@ func _entity(e: Dictionary, size: float) -> void:
 
 func _spawn_enemy_node(e: Dictionary, pos: Vector2) -> void:
 	var cname := String(e.get("char", "demonlord"))
+	var is_boss := bool(e.get("is_boss", false))
 	var root := Node2D.new()
 	root.position = pos
 	world_layer.add_child(root)
-	var spr := _rigfx(cname, 0.5)
-	spr.modulate = Color(1.0, 0.65, 0.65)
+	var spr := _rigfx(cname, 0.78 if is_boss else 0.5)
+	spr.modulate = Color(1.0, 0.45, 0.85) if is_boss else Color(1.0, 0.65, 0.65)
 	root.add_child(spr)
-	var bar_bg := _box(40.0, 6.0, Color(0.1, 0.1, 0.1, 0.8))
-	bar_bg.position = Vector2(0, -42)
+	var bar_w := 64.0 if is_boss else 40.0
+	var bar_y := -66.0 if is_boss else -42.0
+	var bar_bg := _box(bar_w, 6.0, Color(0.1, 0.1, 0.1, 0.8))
+	bar_bg.position = Vector2(0, bar_y)
 	root.add_child(bar_bg)
-	var bar_fg := _box(38.0, 4.0, Color(0.9, 0.2, 0.2))
-	bar_fg.position = Vector2(0, -42)
+	var bar_fg := _box(bar_w - 2.0, 4.0, Color(0.9, 0.2, 0.2))
+	bar_fg.position = Vector2(0, bar_y)
 	root.add_child(bar_fg)
+	if is_boss:
+		_wlabel(pos + Vector2(0.0, bar_y - 16.0), "MINI-BOSS", Color(1.0, 0.55, 0.95))
 	var stat := {
-		"root": root, "spr": spr, "bar_fg": bar_fg,
+		"root": root, "spr": spr, "bar_fg": bar_fg, "bar_w": bar_w - 2.0,
 		"hp": clamp(float(e.get("hp", 60.0)), 1.0, 2000.0),
 		"max_hp": clamp(float(e.get("hp", 60.0)), 1.0, 2000.0),
 		"damage": float(e.get("damage", 8.0)),
@@ -1004,10 +1035,20 @@ func _spawn_enemy_node(e: Dictionary, pos: Vector2) -> void:
 		"patrol_wait": 0.0,
 		"state": "patrol",
 		"attack_cd": 0.0,
+		"proj_cd": 0.0,
 		"char": cname,
+		"is_boss": is_boss,
 	}
 	enemies.append(stat)
-	if enemy_templates.size() < 8:
+	if is_boss:
+		active_boss = stat
+		if boss_name_label:
+			boss_name_label.visible = true
+			boss_bar_bg.visible = true
+			boss_bar_fg.visible = true
+		if banner:
+			banner.text = "MINI-BOSS: the Demonlord blocks the way - watch for its ranged bolts!"
+	elif enemy_templates.size() < 8:
 		enemy_templates.append(stat.duplicate())
 
 func _spawn_hit_fx(pos: Vector2, color: Color) -> void:
@@ -1039,29 +1080,53 @@ func _damage_enemy(stat: Dictionary, amount: float) -> void:
 		return
 	stat["hp"] = float(stat["hp"]) - amount
 	var frac := clamp(float(stat["hp"]) / float(stat["max_hp"]), 0.0, 1.0)
+	var half_w: float = float(stat.get("bar_w", 38.0)) * 0.5
 	var bar_fg: Polygon2D = stat["bar_fg"]
 	bar_fg.polygon = PackedVector2Array([
-		Vector2(-19, -2), Vector2(-19 + 38.0 * frac, -2),
-		Vector2(-19 + 38.0 * frac, 2), Vector2(-19, 2)])
+		Vector2(-half_w, -2), Vector2(-half_w + half_w * 2.0 * frac, -2),
+		Vector2(-half_w + half_w * 2.0 * frac, 2), Vector2(-half_w, 2)])
+	var is_boss := bool(stat.get("is_boss", false))
+	var base_mod := Color(1.0, 0.45, 0.85) if is_boss else Color(1.0, 0.65, 0.65)
 	var spr: AnimatedSprite2D = stat["spr"]
 	spr.modulate = Color(1.0, 1.0, 1.0)
 	_spawn_hit_fx(stat["root"].global_position, Color(1.0, 0.2, 0.1))
 	var flash_tw := create_tween()
-	flash_tw.tween_property(spr, "modulate", Color(1.0, 0.65, 0.65), 0.2)
+	flash_tw.tween_property(spr, "modulate", base_mod, 0.2)
+	if is_boss and boss_bar_fg:
+		boss_bar_fg.polygon = PackedVector2Array([
+			Vector2(-157.0, -5), Vector2(-157.0 + 314.0 * frac, -5),
+			Vector2(-157.0 + 314.0 * frac, 5), Vector2(-157.0, 5)])
 	if float(stat["hp"]) <= 0.0:
 		_kill_enemy(stat)
 
 func _kill_enemy(stat: Dictionary) -> void:
 	var pos: Vector2 = stat["root"].global_position
+	var is_boss := bool(stat.get("is_boss", false))
 	_spawn_hit_fx(pos, Color(1.0, 0.8, 0.2))
 	stat["root"].queue_free()
 	enemies.erase(stat)
 	kills += 1
-	score += 3
+	score += (25 if is_boss else 3)
 	var c := _circle(10, Color(1.0, 0.84, 0.2), 16)
 	c.position = pos
 	world_layer.add_child(c)
 	coins.append(c)
+	if is_boss:
+		# real mini-boss reward: full heal, missile ammo topped up (and the
+		# launcher granted for free if it somehow wasn't found yet), plus the
+		# HUD boss bar/name retire and the fight never respawns this run.
+		boss_defeated = true
+		active_boss = {}
+		if boss_name_label:
+			boss_name_label.visible = false
+			boss_bar_bg.visible = false
+			boss_bar_fg.visible = false
+		player_hp = player_max_hp
+		has_missiles = true
+		missile_count = MISSILE_MAX
+		_camera_shake(0.35, 7.0)
+		if banner:
+			banner.text = "Mini-boss defeated! The Demonlord falls - energy and missiles replenished."
 
 func _damage_player(amount: float, attacker_pos: Vector2 = Vector2.INF) -> void:
 	if invuln_timer > 0.0 or fsm.current_name == &"talk":
@@ -1287,6 +1352,45 @@ func _update_missiles(delta: float) -> void:
 			(node as Node2D).queue_free()
 			missiles.remove_at(i)
 
+# mini-boss ranged bolt: a slow homing-ish straight shot aimed at the player's
+# position at fire time (not true homing), telegraphed by a bright magenta
+# glow so it reads clearly as a dodgeable projectile, not a hitscan.
+func _fire_boss_projectile(from: Vector2, target: Vector2) -> void:
+	var dir := (target - from).normalized()
+	if dir == Vector2.ZERO:
+		dir = Vector2.LEFT
+	var node := _circle(10.0, Color(1.0, 0.25, 0.75), 12)
+	node.position = from
+	world_layer.add_child(node)
+	boss_projectiles.append({"node": node, "dir": dir, "t": 0.0, "pos": from})
+
+func _update_boss_projectiles(delta: float) -> void:
+	for i in range(boss_projectiles.size() - 1, -1, -1):
+		var b: Dictionary = boss_projectiles[i]
+		b["t"] = float(b["t"]) + delta
+		var pos: Vector2 = b["pos"] + (b["dir"] as Vector2) * BOSS_PROJECTILE_SPEED * delta
+		b["pos"] = pos
+		var node = b["node"]
+		if not is_instance_valid(node):
+			boss_projectiles.remove_at(i)
+			continue
+		(node as Node2D).position = pos
+		var hit := false
+		if is_instance_valid(player) and pos.distance_to(player.global_position) < 20.0:
+			_damage_player(BOSS_PROJECTILE_DAMAGE, pos)
+			hit = true
+		var blocked := false
+		if not hit:
+			for r in solid_rects:
+				if r.has_point(pos):
+					blocked = true
+					break
+		if hit or blocked or float(b["t"]) > 2.2:
+			if blocked:
+				_spawn_hit_fx(pos, Color(1.0, 0.25, 0.75))
+			(node as Node2D).queue_free()
+			boss_projectiles.remove_at(i)
+
 func _try_attack() -> void:
 	attack_cd = ATTACK_COOLDOWN
 	attack_fx_timer = 0.15
@@ -1312,15 +1416,22 @@ func _update_enemies(delta: float) -> void:
 		var atk_range := float(stat["attack_range"])
 		var spd := float(stat["speed"])
 		stat["attack_cd"] = max(0.0, float(stat["attack_cd"]) - delta)
+		stat["proj_cd"] = max(0.0, float(stat.get("proj_cd", 0.0)) - delta)
 		if dist_x < aggro:
 			stat["state"] = "chase"
 		elif dist_x > aggro * 1.6:
 			stat["state"] = "patrol"
 		var new_x := root.position.x
 		var spr2: AnimatedSprite2D = stat["spr"]
+		var is_boss := bool(stat.get("is_boss", false))
 		if stat["state"] == "chase":
-			if dist_x > atk_range * 0.8:
-				new_x += signf(to_player.x) * spd * delta
+			if is_boss and dist_x < aggro and dist_x > atk_range * 1.1 and float(stat["proj_cd"]) <= 0.0:
+				# mini-boss keeps its distance and lobs ranged bolts instead of
+				# only chasing in for melee like a regular enemy would.
+				stat["proj_cd"] = BOSS_PROJECTILE_COOLDOWN
+				_fire_boss_projectile(root.global_position + Vector2(0.0, -14.0), pp)
+			elif dist_x > atk_range * 0.8:
+				new_x += signf(to_player.x) * spd * (0.6 if is_boss else 1.0) * delta
 			elif float(stat["attack_cd"]) <= 0.0:
 				stat["attack_cd"] = 1.1
 				_damage_player(float(stat["damage"]), root.global_position)
@@ -1367,6 +1478,12 @@ func _build(data: Dictionary) -> void:
 	enemies.clear()
 	enemy_templates.clear()
 	npcs.clear()
+	boss_projectiles.clear()
+	active_boss = {}
+	if boss_name_label:
+		boss_name_label.visible = false
+		boss_bar_bg.visible = false
+		boss_bar_fg.visible = false
 	var env_d: Dictionary = data.get("env", {})
 	var biome := Color(0.33, 0.3, 0.42)
 	if env_d.has("ground"):
@@ -1476,6 +1593,24 @@ func _setup_hud() -> void:
 	hud.add_theme_color_override("font_color", Color(1, 1, 1))
 	hud.add_theme_font_size_override("font_size", 15)
 	cl.add_child(hud)
+	# mini-boss health bar, screen-space, top-center; hidden until a boss spawns
+	boss_name_label = Label.new()
+	boss_name_label.text = "DEMONLORD"
+	boss_name_label.position = Vector2(576 - 110, 14)
+	boss_name_label.size = Vector2(220, 20)
+	boss_name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	boss_name_label.add_theme_color_override("font_color", Color(1.0, 0.55, 0.95))
+	boss_name_label.add_theme_font_size_override("font_size", 16)
+	boss_name_label.visible = false
+	cl.add_child(boss_name_label)
+	boss_bar_bg = _box(320.0, 16.0, Color(0.1, 0.1, 0.1, 0.85))
+	boss_bar_bg.position = Vector2(576, 46)
+	boss_bar_bg.visible = false
+	cl.add_child(boss_bar_bg)
+	boss_bar_fg = _box(314.0, 10.0, Color(0.95, 0.2, 0.55))
+	boss_bar_fg.position = Vector2(576, 46)
+	boss_bar_fg.visible = false
+	cl.add_child(boss_bar_fg)
 
 func _setup_dialogue_ui() -> void:
 	dialogue_layer = CanvasLayer.new()
@@ -1830,6 +1965,7 @@ func _physics_process(delta: float) -> void:
 		player.add_child(slash_node)
 	_update_beams(delta)
 	_update_missiles(delta)
+	_update_boss_projectiles(delta)
 
 	# --- enemy AI + dynamic spawning ---
 	_update_enemies(delta)
@@ -1842,4 +1978,5 @@ func _physics_process(delta: float) -> void:
 	var door_hud := "OPEN" if door_open else "SEALED"
 	var morph_hud := ("BALL" if fsm.current_name == &"morph" else "ready") if has_morph_ball else "LOCKED"
 	var wall_hud := ("SLIDE" if fsm.current_name == &"wallslide" else "ready") if has_wall_jump else "LOCKED"
-	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile - S/Down morph ball\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   morph %s   wall-jump %s   door %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, morph_hud, wall_hud, door_hud, kills, enemies.size()]
+	var boss_hud := "DEFEATED" if boss_defeated else ("FIGHT!" if not active_boss.is_empty() else ("ahead" if door_open else "-"))
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold) - X/Click melee - Z/RightClick beam (hold C aim up) - Shift missile - S/Down morph ball\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   missiles %s   morph %s   wall-jump %s   door %s   mini-boss %s   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(player_max_hp), missile_hud, morph_hud, wall_hud, door_hud, boss_hud, kills, enemies.size()]
