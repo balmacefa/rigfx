@@ -74,6 +74,390 @@ var spawn_timer := SPAWN_INTERVAL
 var slash_node: Polygon2D
 var spawn_point := Vector2(-120.0, FLOOR_Y - 80.0)
 
+# --- hero finite state machine (idle/run/jump/fall/shoot/hurt/talk) --------
+const SHOOT_STATE_TIME := 0.18
+const HURT_STATE_TIME := 0.28
+var fsm: StateMachine
+var input_x := 0.0
+var on_floor := false
+var jump_pressed_edge := false
+var fire_pressed_edge := false
+var talk_pressed_edge := false
+var talk_key_prev := false
+
+# --- yarn-style dialogue -----------------------------------------------------
+const TALK_RANGE := 54.0
+var npcs: Array[Dictionary] = []
+var yarn_nodes: Dictionary = {}
+var yarn_flags: Dictionary = {}
+var yarn: YarnRunner
+var dialogue_active := false
+var dialogue_layer: CanvasLayer
+var dialogue_panel: Panel
+var dialogue_name_label: Label
+var dialogue_text_label: RichTextLabel
+var dialogue_hint_label: Label
+var dialogue_choice_buttons: Array[Button] = []
+var dialogue_full_text := ""
+var dialogue_revealed := 0.0
+var dialogue_choices_pending: Array = []
+var dialogue_continue_prev := false
+var talk_prompt_label: Label
+var near_npc: Dictionary = {}
+
+const YARN_SOURCE := """
+title: Start
+---
+Guide: Hey there, traveler! Welcome to the ruins.
+Guide: Need a hand getting your bearings?
+-> Yes, show me the controls
+    Guide: Move with A and D, or the arrow keys.
+    Guide: Press Space, W or Up to jump - hold it longer to jump higher.
+    Guide: Aim with C and fire your beam with Z to blast enemies from afar.
+    <<set taught_controls true>>
+    <<jump AskMore>>
+-> No thanks, I've got it
+    Guide: Suit yourself! Watch out for the crystal golems.
+    <<jump Bye>>
+===
+
+title: AskMore
+---
+Guide: Anything else you want to know?
+-> What about melee attacks?
+    Guide: Press X, or click, to slash anything that gets too close.
+    <<jump Bye>>
+-> That's all, thanks!
+    <<jump Bye>>
+===
+
+title: Bye
+---
+Guide: Safe travels! Watch your step near the pit.
+===
+"""
+
+# ---- Hero state base + concrete states (node-based State pattern) ---------
+class HeroState:
+	var game  # untyped back-ref to the World2D script instance (duck-typed)
+	var machine  # untyped back-ref to the owning StateMachine
+	func _init(g, m) -> void:
+		game = g
+		machine = m
+	func enter(_msg: Dictionary) -> void:
+		pass
+	func exit() -> void:
+		pass
+	func physics_update(_delta: float) -> void:
+		pass
+	func handle_input(_event: InputEvent) -> void:
+		pass
+	func allows_movement() -> bool:
+		return true
+	func allows_action() -> bool:
+		return true
+	func _face_and_flip() -> void:
+		if absf(game.input_x) > 0.01:
+			game.facing_x = signf(game.input_x)
+		game.hero.flip_h = game.facing_x < 0.0
+	func _pose(frame_frac: float, speed_scale: float) -> void:
+		var hero: AnimatedSprite2D = game.hero
+		hero.speed_scale = speed_scale
+		var n := hero.sprite_frames.get_frame_count("run")
+		if n > 0:
+			hero.frame = clampi(int(float(n - 1) * frame_frac), 0, n - 1)
+
+class IdleState extends HeroState:
+	func enter(_msg: Dictionary) -> void:
+		game.hero.stop()
+		_pose(0.0, 1.0)
+	func physics_update(_delta: float) -> void:
+		_face_and_flip()
+		if not game.on_floor:
+			machine.transition_to(&"fall", {})
+			return
+		if game.jump_pressed_edge:
+			machine.transition_to(&"jump", {})
+			return
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			machine.transition_to(&"shoot", {"return_state": &"idle"})
+			return
+		if absf(game.input_x) > 0.01:
+			machine.transition_to(&"run", {})
+
+class RunState extends HeroState:
+	func enter(_msg: Dictionary) -> void:
+		game.hero.play("run")
+	func physics_update(_delta: float) -> void:
+		_face_and_flip()
+		game.hero.speed_scale = 1.4
+		if not game.on_floor:
+			machine.transition_to(&"fall", {})
+			return
+		if game.jump_pressed_edge:
+			machine.transition_to(&"jump", {})
+			return
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			machine.transition_to(&"shoot", {"return_state": &"run"})
+			return
+		if absf(game.input_x) <= 0.01:
+			machine.transition_to(&"idle", {})
+
+class JumpState extends HeroState:
+	func enter(_msg: Dictionary) -> void:
+		game.hero.stop()
+		_pose(0.15, 1.0)
+	func physics_update(_delta: float) -> void:
+		_face_and_flip()
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			machine.transition_to(&"shoot", {"return_state": &"jump"})
+			return
+		if game.on_floor:
+			machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+		elif game.player.velocity.y >= 0.0:
+			machine.transition_to(&"fall", {})
+
+class FallState extends HeroState:
+	func enter(_msg: Dictionary) -> void:
+		game.hero.stop()
+		_pose(0.85, 1.0)
+	func physics_update(_delta: float) -> void:
+		_face_and_flip()
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			machine.transition_to(&"shoot", {"return_state": &"fall"})
+			return
+		if game.on_floor:
+			machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+
+class ShootState extends HeroState:
+	var timer := 0.0
+	var return_state: StringName = &"idle"
+	func enter(msg: Dictionary) -> void:
+		return_state = msg.get("return_state", &"idle")
+		timer = game.SHOOT_STATE_TIME
+		game._fire_beam()
+		_pose(0.5, 1.0)
+		game.hero.modulate = Color(1.3, 1.3, 1.6)
+	func exit() -> void:
+		game.hero.modulate = Color(1, 1, 1)
+	func physics_update(delta: float) -> void:
+		_face_and_flip()
+		timer -= delta
+		if game.fire_pressed_edge and game.beam_cd <= 0.0:
+			game._fire_beam()
+			timer = game.SHOOT_STATE_TIME
+		if timer <= 0.0:
+			if not game.on_floor:
+				machine.transition_to(&"fall", {})
+			else:
+				machine.transition_to((&"run" if absf(game.input_x) > 0.01 else &"idle"), {})
+
+class HurtState extends HeroState:
+	var timer := 0.0
+	func allows_movement() -> bool:
+		return false
+	func allows_action() -> bool:
+		return false
+	func enter(msg: Dictionary) -> void:
+		timer = game.HURT_STATE_TIME
+		game.hero.stop()
+		_pose(0.0, 1.0)
+		var kdir: float = msg.get("dir", -game.facing_x)
+		game.player.velocity = Vector2(kdir * 220.0, -180.0)
+	func physics_update(delta: float) -> void:
+		timer -= delta
+		if timer <= 0.0:
+			if not game.on_floor:
+				machine.transition_to(&"fall", {})
+			else:
+				machine.transition_to(&"idle", {})
+
+class TalkState extends HeroState:
+	func allows_movement() -> bool:
+		return false
+	func allows_action() -> bool:
+		return false
+	func enter(_msg: Dictionary) -> void:
+		game.hero.stop()
+		_pose(0.0, 1.0)
+		game.player.velocity = Vector2.ZERO
+	func physics_update(_delta: float) -> void:
+		game.player.velocity = Vector2.ZERO
+
+class StateMachine:
+	var states: Dictionary = {}
+	var current: HeroState
+	var current_name: StringName = &""
+	func add_state(n: StringName, s: HeroState) -> void:
+		states[n] = s
+	func start(n: StringName) -> void:
+		current = states[n]
+		current_name = n
+		current.enter({})
+	func transition_to(n: StringName, msg: Dictionary = {}) -> void:
+		if current_name == n:
+			return
+		if current:
+			current.exit()
+		current = states[n]
+		current_name = n
+		current.enter(msg)
+	func physics_update(delta: float) -> void:
+		if current:
+			current.physics_update(delta)
+	func handle_input(event: InputEvent) -> void:
+		if current:
+			current.handle_input(event)
+
+# ---- Yarn-style dialogue parser + runner ------------------------------------
+class YarnRunner:
+	var nodes: Dictionary = {}
+	var flags: Dictionary = {}
+	var stack: Array = []
+	var pending_choices: Array = []
+	var current_speaker := ""
+	var current_text := ""
+	var on_line: Callable
+	var on_choices: Callable
+	var on_end: Callable
+	func start(node_name: String) -> void:
+		if not nodes.has(node_name):
+			return
+		stack = [{"list": nodes[node_name], "idx": 0}]
+		_advance()
+	func continue_line() -> void:
+		if pending_choices.size() > 0:
+			return
+		_advance()
+	func choose(i: int) -> void:
+		if i < 0 or i >= pending_choices.size():
+			return
+		var branch: Array = pending_choices[i]["branch"]
+		pending_choices = []
+		stack.append({"list": branch, "idx": 0})
+		_advance()
+	func _advance() -> void:
+		while true:
+			if stack.is_empty():
+				if on_end.is_valid():
+					on_end.call()
+				return
+			var frame: Dictionary = stack[stack.size() - 1]
+			var list: Array = frame["list"]
+			var idx: int = frame["idx"]
+			if idx >= list.size():
+				stack.pop_back()
+				continue
+			var stmt: Dictionary = list[idx]
+			var kind := String(stmt["type"])
+			if kind == "line":
+				frame["idx"] = idx + 1
+				current_speaker = String(stmt["speaker"])
+				current_text = String(stmt["text"])
+				pending_choices = []
+				if on_line.is_valid():
+					on_line.call(current_speaker, current_text)
+				return
+			elif kind == "set":
+				flags[String(stmt["flag"])] = stmt["value"]
+				frame["idx"] = idx + 1
+			elif kind == "jump":
+				var target := String(stmt["target"])
+				if nodes.has(target):
+					stack = [{"list": nodes[target], "idx": 0}]
+				else:
+					stack.pop_back()
+			elif kind == "choice":
+				var j := idx
+				var opts: Array = []
+				while j < list.size() and String(list[j]["type"]) == "choice":
+					opts.append(list[j])
+					j += 1
+				frame["idx"] = j
+				if opts.is_empty():
+					continue
+				pending_choices = opts
+				current_speaker = ""
+				current_text = ""
+				if on_choices.is_valid():
+					var texts: Array = []
+					for o in opts:
+						texts.append(String(o["text"]))
+					on_choices.call(texts)
+				return
+			else:
+				frame["idx"] = idx + 1
+
+# ---- Yarn text parser (title/---/=== nodes, -> choices, <<jump>>/<<set>>) --
+func _parse_yarn(source: String) -> Dictionary:
+	var out: Dictionary = {}
+	var lines := source.split("\n")
+	var i := 0
+	while i < lines.size():
+		var trimmed: String = lines[i].strip_edges()
+		if trimmed.begins_with("title:"):
+			var title := trimmed.substr(6).strip_edges()
+			i += 1
+			while i < lines.size() and lines[i].strip_edges() != "---":
+				i += 1
+			i += 1
+			var body_lines: Array = []
+			while i < lines.size() and lines[i].strip_edges() != "===":
+				body_lines.append(lines[i])
+				i += 1
+			i += 1
+			out[title] = _parse_body(body_lines)
+		else:
+			i += 1
+	return out
+
+func _parse_body(lines: Array) -> Array:
+	var entries: Array = []
+	for raw in lines:
+		var rs: String = String(raw).rstrip(" \t")
+		if rs.strip_edges() == "":
+			continue
+		var indent := 0
+		while indent < rs.length() and rs[indent] == " ":
+			indent += 1
+		var text := rs.substr(indent).strip_edges()
+		if text.begins_with("//"):
+			continue
+		entries.append({"indent": indent, "text": text})
+	var pos := {"i": 0}
+	return _parse_block(entries, pos, -1)
+
+func _parse_block(entries: Array, pos: Dictionary, parent_indent: int) -> Array:
+	var result: Array = []
+	while int(pos["i"]) < entries.size():
+		var e: Dictionary = entries[int(pos["i"])]
+		if int(e["indent"]) <= parent_indent:
+			break
+		var text: String = e["text"]
+		if text.begins_with("-> "):
+			var choice_indent: int = int(e["indent"])
+			pos["i"] = int(pos["i"]) + 1
+			var branch := _parse_block(entries, pos, choice_indent)
+			result.append({"type": "choice", "text": text.substr(3).strip_edges(), "branch": branch})
+		elif text.begins_with("<<") and text.ends_with(">>"):
+			var inner := text.trim_prefix("<<").trim_suffix(">>").strip_edges()
+			var parts := inner.split(" ", false)
+			if parts.size() > 0 and parts[0] == "jump":
+				result.append({"type": "jump", "target": (parts[1] if parts.size() > 1 else "")})
+			elif parts.size() > 0 and parts[0] == "set":
+				result.append({"type": "set", "flag": (parts[1] if parts.size() > 1 else ""), "value": (parts[2] if parts.size() > 2 else "true")})
+			pos["i"] = int(pos["i"]) + 1
+		else:
+			var speaker := ""
+			var body_text := text
+			var colon := text.find(":")
+			if colon > 0:
+				speaker = text.substr(0, colon).strip_edges()
+				body_text = text.substr(colon + 1).strip_edges()
+			result.append({"type": "line", "speaker": speaker, "text": body_text})
+			pos["i"] = int(pos["i"]) + 1
+	return result
+
 func _ready() -> void:
 	print("W2D_READY_START")
 	RenderingServer.set_default_clear_color(Color(0.06, 0.07, 0.12))
@@ -84,6 +468,15 @@ func _ready() -> void:
 	_build_room(Color(0.33, 0.3, 0.42))
 	_setup_player()
 	_setup_hud()
+	_setup_dialogue_ui()
+	yarn_nodes = _parse_yarn(YARN_SOURCE)
+	yarn = YarnRunner.new()
+	yarn.nodes = yarn_nodes
+	yarn.flags = yarn_flags
+	yarn.on_line = Callable(self, "_on_yarn_line")
+	yarn.on_choices = Callable(self, "_on_yarn_choices")
+	yarn.on_end = Callable(self, "_on_yarn_end")
+	_spawn_guide_npc()
 	http = HTTPRequest.new()
 	add_child(http)
 	http.request_completed.connect(_on_world)
@@ -273,6 +666,7 @@ func _entity(e: Dictionary, size: float) -> void:
 		var spr := _rigfx(cname, 0.5)
 		spr.position = pos
 		world_layer.add_child(spr)
+		npcs.append({"root": spr, "dialogue": String(e.get("dialogue", "Start"))})
 	elif kind == "enemy":
 		pos.y -= 20.0
 		_spawn_enemy_node(e, pos)
@@ -371,14 +765,20 @@ func _kill_enemy(stat: Dictionary) -> void:
 	world_layer.add_child(c)
 	coins.append(c)
 
-func _damage_player(amount: float) -> void:
-	if invuln_timer > 0.0:
+func _damage_player(amount: float, attacker_pos: Vector2 = Vector2.INF) -> void:
+	if invuln_timer > 0.0 or fsm.current_name == &"talk":
 		return
 	player_hp = max(0.0, player_hp - amount)
 	invuln_timer = PLAYER_INVULN_TIME
 	var flash_tw := create_tween()
 	flash_tw.tween_property(hero, "modulate", Color(1.0, 0.3, 0.3), 0.08)
 	flash_tw.tween_property(hero, "modulate", Color(1.0, 1.0, 1.0), 0.25)
+	var kdir := -facing_x
+	if attacker_pos != Vector2.INF:
+		kdir = signf(player.global_position.x - attacker_pos.x)
+		if kdir == 0.0:
+			kdir = -facing_x
+	fsm.transition_to(&"hurt", {"dir": kdir})
 	if player_hp <= 0.0:
 		_respawn_player()
 
@@ -387,6 +787,9 @@ func _respawn_player() -> void:
 	player.velocity = Vector2.ZERO
 	player_hp = PLAYER_MAX_HP
 	invuln_timer = PLAYER_INVULN_TIME * 2.0
+	if fsm:
+		fsm.current_name = &""
+		fsm.transition_to(&"idle", {})
 
 func _fire_beam() -> void:
 	beam_cd = BEAM_COOLDOWN
@@ -467,7 +870,7 @@ func _update_enemies(delta: float) -> void:
 				new_x += signf(to_player.x) * spd * delta
 			elif float(stat["attack_cd"]) <= 0.0:
 				stat["attack_cd"] = 1.1
-				_damage_player(float(stat["damage"]))
+				_damage_player(float(stat["damage"]), root.global_position)
 			spr2.flip_h = to_player.x < 0.0
 		else:
 			var home: Vector2 = stat["home"]
@@ -501,22 +904,28 @@ func _spawn_wild_enemy() -> void:
 	_spawn_enemy_node(e, pos)
 
 func _build(data: Dictionary) -> void:
+	if dialogue_active:
+		dialogue_active = false
+		if dialogue_panel:
+			dialogue_panel.visible = false
 	for c in world_layer.get_children():
 		c.queue_free()
 	coins.clear()
 	enemies.clear()
 	enemy_templates.clear()
+	npcs.clear()
 	var env_d: Dictionary = data.get("env", {})
 	var biome := Color(0.33, 0.3, 0.42)
 	if env_d.has("ground"):
 		biome = _col(env_d["ground"])
 	RenderingServer.set_default_clear_color(biome.darkened(0.6))
 	_build_room(biome)
+	_spawn_guide_npc()
 	var size := clamp(float(data.get("size", 240)), 80.0, 400.0)
 	rng.seed = int(data.get("seed", 1337))
 	if data.has("hero"):
 		hero.sprite_frames = _frames_for(String(data["hero"]))
-		hero.play("run")
+		hero.animation = "run"
 	var ents = data.get("entities", [])
 	for idx in min(ents.size(), 40):
 		if ents[idx] is Dictionary: _entity(ents[idx], size)
@@ -531,6 +940,9 @@ func _build(data: Dictionary) -> void:
 		banner.text = String(data.get("message", "rigfx world"))
 	player.global_position = spawn_point
 	player.velocity = Vector2.ZERO
+	if fsm:
+		fsm.current_name = &""
+		fsm.transition_to(&"idle", {})
 
 func _setup_player() -> void:
 	player = CharacterBody2D.new()
@@ -549,6 +961,15 @@ func _setup_player() -> void:
 	cam.position_smoothing_speed = 8.0
 	player.add_child(cam)
 	_apply_cam_limits()
+	fsm = StateMachine.new()
+	fsm.add_state(&"idle", IdleState.new(self, fsm))
+	fsm.add_state(&"run", RunState.new(self, fsm))
+	fsm.add_state(&"jump", JumpState.new(self, fsm))
+	fsm.add_state(&"fall", FallState.new(self, fsm))
+	fsm.add_state(&"shoot", ShootState.new(self, fsm))
+	fsm.add_state(&"hurt", HurtState.new(self, fsm))
+	fsm.add_state(&"talk", TalkState.new(self, fsm))
+	fsm.start(&"idle")
 
 func _setup_hud() -> void:
 	var cl := CanvasLayer.new()
@@ -565,53 +986,224 @@ func _setup_hud() -> void:
 	hud.add_theme_font_size_override("font_size", 15)
 	cl.add_child(hud)
 
+func _setup_dialogue_ui() -> void:
+	dialogue_layer = CanvasLayer.new()
+	add_child(dialogue_layer)
+	talk_prompt_label = Label.new()
+	talk_prompt_label.text = "[E / Up] Talk"
+	talk_prompt_label.visible = false
+	talk_prompt_label.position = Vector2(500, 580)
+	talk_prompt_label.add_theme_color_override("font_color", Color(1, 1, 0.6))
+	talk_prompt_label.add_theme_font_size_override("font_size", 16)
+	dialogue_layer.add_child(talk_prompt_label)
+	dialogue_panel = Panel.new()
+	dialogue_panel.visible = false
+	dialogue_panel.anchor_left = 0.0
+	dialogue_panel.anchor_right = 1.0
+	dialogue_panel.anchor_top = 1.0
+	dialogue_panel.anchor_bottom = 1.0
+	dialogue_panel.offset_left = 60
+	dialogue_panel.offset_right = -60
+	dialogue_panel.offset_top = -190
+	dialogue_panel.offset_bottom = -24
+	dialogue_layer.add_child(dialogue_panel)
+	dialogue_name_label = Label.new()
+	dialogue_name_label.position = Vector2(18, 10)
+	dialogue_name_label.add_theme_color_override("font_color", Color(0.4, 1.0, 0.9))
+	dialogue_name_label.add_theme_font_size_override("font_size", 18)
+	dialogue_panel.add_child(dialogue_name_label)
+	dialogue_text_label = RichTextLabel.new()
+	dialogue_text_label.position = Vector2(18, 38)
+	dialogue_text_label.size = Vector2(900, 80)
+	dialogue_text_label.bbcode_enabled = false
+	dialogue_text_label.scroll_active = false
+	dialogue_text_label.add_theme_color_override("default_color", Color(1, 1, 1))
+	dialogue_text_label.add_theme_font_size_override("normal_font_size", 17)
+	dialogue_panel.add_child(dialogue_text_label)
+	dialogue_hint_label = Label.new()
+	dialogue_hint_label.position = Vector2(18, 122)
+	dialogue_hint_label.text = "[Space/E/Click] continue"
+	dialogue_hint_label.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7))
+	dialogue_hint_label.add_theme_font_size_override("font_size", 13)
+	dialogue_panel.add_child(dialogue_hint_label)
+	for i in 4:
+		var b := Button.new()
+		b.position = Vector2(18, 118 + i * 30)
+		b.size = Vector2(900, 26)
+		b.visible = false
+		var idx := i
+		b.pressed.connect(func(): _choose_dialogue(idx))
+		dialogue_panel.add_child(b)
+		dialogue_choice_buttons.append(b)
+
+func _spawn_guide_npc() -> void:
+	var pos := Vector2(220.0, FLOOR_Y - 20.0)
+	var root := Node2D.new()
+	root.position = pos
+	world_layer.add_child(root)
+	var spr := _rigfx("knight", 0.5)
+	root.add_child(spr)
+	_wlabel(pos, "Guide", Color(0.6, 1.0, 1.0))
+	npcs.append({"root": root, "dialogue": "Start"})
+
+func _nearest_npc(pp: Vector2) -> Dictionary:
+	var best := {}
+	var best_d := INF
+	for n in npcs:
+		if not is_instance_valid(n["root"]):
+			continue
+		var d: float = pp.distance_to((n["root"] as Node2D).global_position)
+		if d < best_d:
+			best_d = d
+			best = n
+	if best_d <= TALK_RANGE:
+		return best
+	return {}
+
+func _try_start_dialogue(npc: Dictionary) -> void:
+	if dialogue_active or npc.is_empty():
+		return
+	dialogue_active = true
+	dialogue_panel.visible = true
+	talk_prompt_label.visible = false
+	fsm.transition_to(&"talk", {})
+	yarn.start(String(npc.get("dialogue", "Start")))
+
+func _on_yarn_line(speaker: String, full_text: String) -> void:
+	dialogue_full_text = full_text
+	dialogue_revealed = 0.0
+	dialogue_name_label.text = speaker
+	dialogue_text_label.text = ""
+	dialogue_hint_label.text = "[Space/E/Click] continue"
+	for b in dialogue_choice_buttons:
+		b.visible = false
+	dialogue_choices_pending = []
+
+func _on_yarn_choices(options: Array) -> void:
+	dialogue_full_text = ""
+	dialogue_revealed = 0.0
+	dialogue_name_label.text = ""
+	dialogue_text_label.text = "Choose:"
+	dialogue_choices_pending = options
+	dialogue_hint_label.text = "[1-%d or click] choose" % options.size()
+	for i in dialogue_choice_buttons.size():
+		var b := dialogue_choice_buttons[i]
+		if i < options.size():
+			b.text = "%d. %s" % [i + 1, options[i]]
+			b.visible = true
+		else:
+			b.visible = false
+
+func _choose_dialogue(i: int) -> void:
+	if dialogue_choices_pending.is_empty():
+		return
+	dialogue_choices_pending = []
+	yarn.choose(i)
+
+func _on_yarn_end() -> void:
+	dialogue_active = false
+	dialogue_panel.visible = false
+	dialogue_choices_pending = []
+	if fsm.current_name == &"talk":
+		fsm.transition_to((&"run" if absf(input_x) > 0.01 else &"idle"), {})
+
+func _process_dialogue(delta: float) -> void:
+	if not dialogue_active:
+		return
+	if dialogue_choices_pending.is_empty() and dialogue_full_text.length() > 0:
+		dialogue_revealed = min(dialogue_revealed + delta * 42.0, float(dialogue_full_text.length()))
+		dialogue_text_label.text = dialogue_full_text.substr(0, int(dialogue_revealed))
+	var continue_held := Input.is_key_pressed(KEY_SPACE) or Input.is_key_pressed(KEY_E) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+	var continue_pressed := continue_held and not dialogue_continue_prev
+	dialogue_continue_prev = continue_held
+	if dialogue_choices_pending.is_empty():
+		if continue_pressed:
+			if int(dialogue_revealed) < dialogue_full_text.length():
+				dialogue_revealed = float(dialogue_full_text.length())
+				dialogue_text_label.text = dialogue_full_text
+			else:
+				yarn.continue_line()
+	else:
+		for i in range(1, min(dialogue_choices_pending.size(), 9) + 1):
+			var key := KEY_0 + i
+			if Input.is_key_pressed(key):
+				_choose_dialogue(i - 1)
+				break
+
 func _physics_process(delta: float) -> void:
-	var input_x := 0.0
-	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): input_x -= 1.0
-	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): input_x += 1.0
+	var raw_x := 0.0
+	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT): raw_x -= 1.0
+	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT): raw_x += 1.0
 	var jump_held := Input.is_key_pressed(KEY_SPACE) or Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W)
 	var jump_pressed := jump_held and not jump_held_prev
 	var jump_released := (not jump_held) and jump_held_prev
 	jump_held_prev = jump_held
 
-	var on_floor := player.is_on_floor()
-	if on_floor:
-		coyote_timer = COYOTE_TIME
-	else:
-		coyote_timer = max(0.0, coyote_timer - delta)
-	if jump_pressed:
-		jump_buffer_timer = JUMP_BUFFER_TIME
-	else:
-		jump_buffer_timer = max(0.0, jump_buffer_timer - delta)
+	var fire_held := Input.is_key_pressed(KEY_Z) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
+	var fire_pressed := fire_held and not beam_pressed_prev
+	beam_pressed_prev = fire_held
 
-	var vel := player.velocity
-	vel.y += GRAVITY * delta
-	if vel.y > MAX_FALL_SPEED:
-		vel.y = MAX_FALL_SPEED
-	if jump_buffer_timer > 0.0 and coyote_timer > 0.0:
-		vel.y = JUMP_VELOCITY
-		jump_buffer_timer = 0.0
-		coyote_timer = 0.0
-	if jump_released and vel.y < 0.0:
-		vel.y *= JUMP_CUT_MULT
+	var talk_held := Input.is_key_pressed(KEY_E) or Input.is_action_pressed(&"ui_up")
+	var talk_pressed := talk_held and not talk_key_prev
+	talk_key_prev = talk_held
 
-	var target_speed := input_x * MOVE_SPEED
-	if on_floor:
-		vel.x = target_speed
+	var talk_active := fsm.current_name == &"talk"
+	var move_locked := not fsm.current.allows_movement()
+
+	input_x = (0.0 if move_locked else raw_x)
+	jump_pressed_edge = jump_pressed and not move_locked
+	fire_pressed_edge = fire_pressed and not move_locked
+	talk_pressed_edge = talk_pressed
+
+	if talk_active:
+		player.velocity = Vector2.ZERO
+		on_floor = player.is_on_floor()
+		player.move_and_slide()
 	else:
-		vel.x = lerp(vel.x, target_speed, AIR_CONTROL)
-	player.velocity = vel
-	player.move_and_slide()
+		on_floor = player.is_on_floor()
+		if on_floor:
+			coyote_timer = COYOTE_TIME
+		else:
+			coyote_timer = max(0.0, coyote_timer - delta)
+		if jump_pressed_edge:
+			jump_buffer_timer = JUMP_BUFFER_TIME
+		else:
+			jump_buffer_timer = max(0.0, jump_buffer_timer - delta)
+
+		var vel := player.velocity
+		vel.y += GRAVITY * delta
+		if vel.y > MAX_FALL_SPEED:
+			vel.y = MAX_FALL_SPEED
+		if jump_buffer_timer > 0.0 and coyote_timer > 0.0:
+			vel.y = JUMP_VELOCITY
+			jump_buffer_timer = 0.0
+			coyote_timer = 0.0
+		if jump_released and vel.y < 0.0:
+			vel.y *= JUMP_CUT_MULT
+
+		if not move_locked:
+			var target_speed := input_x * MOVE_SPEED
+			if on_floor:
+				vel.x = target_speed
+			else:
+				vel.x = lerp(vel.x, target_speed, AIR_CONTROL)
+		player.velocity = vel
+		player.move_and_slide()
 
 	# fell into the void beneath the room -> respawn
 	if player.global_position.y > FLOOR_Y + 1200.0:
 		_respawn_player()
 
-	var moving := absf(input_x) > 0.01
-	if moving:
-		facing_x = signf(input_x)
-		hero.flip_h = facing_x < 0.0
-	hero.speed_scale = 1.4 if (moving and on_floor) else (1.0 if not on_floor else 0.4)
+	on_floor = player.is_on_floor()
+	fsm.physics_update(delta)
+
+	# --- NPC proximity + talk trigger (locks hero into the 'talk' state) ---
+	var pp0 := player.global_position
+	near_npc = _nearest_npc(pp0)
+	talk_prompt_label.visible = (not near_npc.is_empty()) and not dialogue_active
+	if talk_pressed_edge and not dialogue_active and not near_npc.is_empty():
+		_try_start_dialogue(near_npc)
+	_process_dialogue(delta)
 
 	var pp := player.global_position
 	for i in range(coins.size() - 1, -1, -1):
@@ -622,14 +1214,26 @@ func _physics_process(delta: float) -> void:
 		if pp.distance_to(c.global_position) < 26.0:
 			c.queue_free(); coins.remove_at(i); score += 1
 
-	# --- combat input ---
+	# --- combat input (melee stays independent of the beam FSM state) ---
 	attack_cd = max(0.0, attack_cd - delta)
 	attack_fx_timer = max(0.0, attack_fx_timer - delta)
 	invuln_timer = max(0.0, invuln_timer - delta)
-	var attack_pressed := Input.is_key_pressed(KEY_X) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
-	if attack_pressed and not attack_pressed_prev and attack_cd <= 0.0:
-		_try_attack()
-	attack_pressed_prev = attack_pressed
+	beam_cd = max(0.0, beam_cd - delta)
+	if not move_locked:
+		var attack_pressed := Input.is_key_pressed(KEY_X) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+		if attack_pressed and not attack_pressed_prev and attack_cd <= 0.0:
+			_try_attack()
+		attack_pressed_prev = attack_pressed
+		# --- beam aim direction (hold C to aim up / diagonal, like Samus); actual
+		# firing + cooldown is owned by the hero FSM's 'shoot' state now. ---
+		var aim_up := Input.is_key_pressed(KEY_C)
+		if aim_up:
+			var h := input_x if absf(input_x) > 0.01 else 0.0
+			aim_dir = Vector2(h, -1.0).normalized()
+		else:
+			aim_dir = Vector2(facing_x, 0.0)
+	else:
+		attack_pressed_prev = false
 	var facing := Vector2(facing_x, 0.0)
 	if is_instance_valid(slash_node):
 		slash_node.visible = attack_fx_timer > 0.0
@@ -639,19 +1243,6 @@ func _physics_process(delta: float) -> void:
 	elif attack_fx_timer > 0.0:
 		slash_node = _diamond(26.0, Color(1.0, 1.0, 0.8, 0.85))
 		hero.add_child(slash_node)
-
-	# --- beam aiming + firing (hold C to aim up / diagonal, like Samus) ---
-	var aim_up := Input.is_key_pressed(KEY_C)
-	if aim_up:
-		var h := input_x if absf(input_x) > 0.01 else 0.0
-		aim_dir = Vector2(h, -1.0).normalized()
-	else:
-		aim_dir = Vector2(facing_x, 0.0)
-	beam_cd = max(0.0, beam_cd - delta)
-	var beam_pressed := Input.is_key_pressed(KEY_Z) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
-	if beam_pressed and not beam_pressed_prev and beam_cd <= 0.0:
-		_fire_beam()
-	beam_pressed_prev = beam_pressed
 	_update_beams(delta)
 
 	# --- enemy AI + dynamic spawning ---
