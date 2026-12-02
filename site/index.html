@@ -45,7 +45,8 @@ footer{color:var(--mut);font-size:.9rem}
 <source src="https://balmacefa.github.io/rigfx/media/rigfx-demo.mp4" type="video/mp4">
 Your browser does not support the video tag.</video><style>video:focus-visible{outline:2px solid var(--acc);outline-offset:4px}</style>
 <figcaption style="color:var(--mut);font-size:.9rem;margin-top:8px">2-minute tour: 17 characters, 12 moves, one rig. Narration and backgrounds generated on GPU for pennies; every animation rendered on CPU.</figcaption></figure>
-<div class="moves" id="moves" role="group" aria-label="Move"></div>
+<p id="moves-label" style="margin:0 0 .4em;color:var(--mut);font-size:.9rem;font-weight:600;letter-spacing:.02em;text-transform:uppercase">Pick a move to preview</p>
+<div class="moves" id="moves" role="group" aria-labelledby="moves-label"></div>
 <div class="grid" id="grid" role="region" aria-live="polite" aria-label="Character gallery"></div>
 <div id="status" role="status" aria-live="polite" class="visually-hidden"></div>
 <h2>Add your own character</h2>
