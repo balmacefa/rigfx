@@ -12,7 +12,7 @@ git pull -q "https://x-access-token:${GITHUB_TOKEN}@github.com/balmacefa/rigfx.g
 
 EXIST=$(ls chars2d/*.json 2>/dev/null | xargs -n1 basename 2>/dev/null | sed 's/.json//' | paste -sd, -)
 PROMPT="You are a pixel-art art director for the open-source project rigfx. Design ONE brand-new character, distinct from these existing ones: ${EXIST}. Output ONLY ONE single line, exactly starting with 'node tools/new-character.mjs', with: <name lowercase letters only> --legS <n> --torsoS <n> --armS <n> --headS <n> --neckS <n> --widthS <n> --thick <n> (each multiplier 0.6-1.8) --head <comma-separated from: helmet,visor,horns,wizardhat,hood,ears,mohawk,tusks,antenna,bighair,crown> --gear <comma-separated from: pauldrons,cape,belt,backpack,tail> --color #RRGGBB --core #RRGGBB . No prose, no backticks."
-RES=$(cd /tmp && pi -p "$PROMPT" </dev/null)
+RES=$(cd /tmp && pi --model claude-sonnet-5 -p "$PROMPT" </dev/null)
 CMD=$(printf '%s\n' "$RES" | grep -m1 '^node tools/new-character.mjs' || true)
 [ -z "$CMD" ] && { echo "no CMD from pi; got: $RES"; exit 1; }
 NAME=$(printf '%s' "$CMD" | awk '{print $3}')

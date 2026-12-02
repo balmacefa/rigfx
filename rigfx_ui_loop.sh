@@ -65,7 +65,7 @@ HARD CONSTRAINTS (breaking these fails the run):
 
 Edit the files in place with your file tools. This is autonomous and ships straight to production, so make it correct and complete. End by stating, in one line, the feature you shipped."
 
-cd "$REPO" && pi -p "$PROMPT" </dev/null 2>&1 | tail -6
+cd "$REPO" && pi --model claude-sonnet-5 -p "$PROMPT" </dev/null 2>&1 | tail -6
 
 # --- safety gate ---
 CHANGED=$(git diff --name-only; git ls-files --others --exclude-standard site/)

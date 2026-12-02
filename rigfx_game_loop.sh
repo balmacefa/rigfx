@@ -17,7 +17,7 @@ echo "== ask pi to grow the game =="
 PROMPT='You are a senior game developer working in this git repo for rigfx. The file site/game.html is a single-file browser game ("rigfx arena") that reuses the pixel-art character animations in site/media/ (GIFs named <char>-<move>.gif; character list in site/media/chars.json; moves: sword-combo, fireball-throw, ice-lance-throw, lightning-call, meteor-call, ground-pound, rocket-launcher, holy-smite, dash-strike, earth-stomp, arrow-shot, pistol-shots).
 Ship ONE SUBSTANTIAL feature this run that makes the game meaningfully MORE fun and alive -- be ambitious, not timid. Good directions: a real combat/damage system, enemy waves or a boss, character picker + roster, progression (levels/score/leaderboard in localStorage), special moves/combos/crit/blocking, pickups/power-ups, juice (screen shake, hit flashes, particles via canvas/CSS), WebAudio sound, a HUD, or a new game mode. You MAY significantly extend the file to do it well.
 HARD CONSTRAINTS (breaking these reverts the run): keep it a SINGLE self-contained file (inline CSS/JS, no external deps/build); keep loading characters from media/chars.json and using media/<char>-<move>.gif so new auto-generated characters keep working; keep the back link to "/"; do NOT touch any other file. End by stating, in one line, the feature you shipped.'
-cd "$REPO" && pi -p "$PROMPT" </dev/null | tail -6
+cd "$REPO" && pi --model claude-sonnet-5 -p "$PROMPT" </dev/null | tail -6
 
 # safety: must stay a working single file that still uses the roster
 if ! grep -q "chars.json" site/game.html || ! grep -q "media/" site/game.html; then
