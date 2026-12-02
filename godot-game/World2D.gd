@@ -42,6 +42,16 @@ var coyote_timer := 0.0
 var jump_buffer_timer := 0.0
 var jump_held_prev := false
 
+# --- beam weapon (Metroid-style ranged shot, aimable up/diagonal) ----------
+const BEAM_SPEED := 760.0
+const BEAM_COOLDOWN := 0.25
+const BEAM_DAMAGE := 16.0
+const BEAM_LIFETIME := 0.8
+var aim_dir := Vector2.RIGHT
+var beam_cd := 0.0
+var beam_pressed_prev := false
+var beams: Array[Dictionary] = []
+
 # --- combat / AI system -----------------------------------------------------
 const ATTACK_COOLDOWN := 0.4
 const ATTACK_RANGE := 54.0
@@ -378,6 +388,49 @@ func _respawn_player() -> void:
 	player_hp = PLAYER_MAX_HP
 	invuln_timer = PLAYER_INVULN_TIME * 2.0
 
+func _fire_beam() -> void:
+	beam_cd = BEAM_COOLDOWN
+	var dir := aim_dir
+	var start: Vector2 = player.global_position + dir * 20.0 + Vector2(0.0, -6.0)
+	var node: Polygon2D
+	if absf(dir.y) > 0.6 and absf(dir.x) < 0.4:
+		node = _diamond(8.0, Color(0.3, 1.0, 0.9))
+	else:
+		node = _box(14.0, 6.0, Color(0.3, 1.0, 0.9))
+	node.rotation = dir.angle()
+	node.position = start
+	world_layer.add_child(node)
+	beams.append({"node": node, "dir": dir, "t": 0.0, "pos": start})
+
+func _update_beams(delta: float) -> void:
+	for i in range(beams.size() - 1, -1, -1):
+		var b: Dictionary = beams[i]
+		b["t"] = float(b["t"]) + delta
+		var pos: Vector2 = b["pos"] + (b["dir"] as Vector2) * BEAM_SPEED * delta
+		b["pos"] = pos
+		var node = b["node"]
+		if not is_instance_valid(node):
+			beams.remove_at(i)
+			continue
+		(node as Node2D).position = pos
+		var hit := false
+		for stat in enemies.duplicate():
+			if not is_instance_valid(stat["root"]):
+				continue
+			if pos.distance_to(stat["root"].global_position) < 26.0:
+				_damage_enemy(stat, BEAM_DAMAGE)
+				hit = true
+				break
+		var blocked := false
+		if not hit:
+			for r in solid_rects:
+				if r.has_point(pos):
+					blocked = true
+					break
+		if hit or blocked or float(b["t"]) > BEAM_LIFETIME:
+			(node as Node2D).queue_free()
+			beams.remove_at(i)
+
 func _try_attack() -> void:
 	attack_cd = ATTACK_COOLDOWN
 	attack_fx_timer = 0.15
@@ -587,6 +640,20 @@ func _physics_process(delta: float) -> void:
 		slash_node = _diamond(26.0, Color(1.0, 1.0, 0.8, 0.85))
 		hero.add_child(slash_node)
 
+	# --- beam aiming + firing (hold C to aim up / diagonal, like Samus) ---
+	var aim_up := Input.is_key_pressed(KEY_C)
+	if aim_up:
+		var h := input_x if absf(input_x) > 0.01 else 0.0
+		aim_dir = Vector2(h, -1.0).normalized()
+	else:
+		aim_dir = Vector2(facing_x, 0.0)
+	beam_cd = max(0.0, beam_cd - delta)
+	var beam_pressed := Input.is_key_pressed(KEY_Z) or Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT)
+	if beam_pressed and not beam_pressed_prev and beam_cd <= 0.0:
+		_fire_beam()
+	beam_pressed_prev = beam_pressed
+	_update_beams(delta)
+
 	# --- enemy AI + dynamic spawning ---
 	_update_enemies(delta)
 	spawn_timer -= delta
@@ -594,4 +661,4 @@ func _physics_process(delta: float) -> void:
 		spawn_timer = SPAWN_INTERVAL
 		_spawn_wild_enemy()
 
-	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold=higher) - X/Click attack\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(PLAYER_MAX_HP), kills, enemies.size()]
+	hud.text = "Side-scroll platformer - A/D move - Space/Up jump (hold=higher) - X/Click melee - Z/RightClick beam - hold C to aim up\npos %d, %d   on_floor %s   coins %d\nHP %d/%d   kills %d   enemies %d" % [int(pp.x), int(pp.y), str(on_floor), score, int(player_hp), int(PLAYER_MAX_HP), kills, enemies.size()]
